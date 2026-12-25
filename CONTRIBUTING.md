@@ -96,8 +96,9 @@ X-Now/
 ├── dist/                   # Release builds: standalone exes, checksums.txt, installers/ (git-ignored)
 ├── scripts/
 │   ├── verify-xnow-helpers.js        # jsdom contract harness (104 assertions)
-│   ├── verify-xnow-ui.js             # jsdom UI harness (98 assertions)
-│   ├── verify-xnow-settings-live.js  # live Settings and media suite over CDP (172 checks, Windows)
+│   ├── verify-xnow-ui.js             # jsdom UI harness (99 assertions)
+│   ├── verify-xnow-settings-live.js  # live Settings and media suite over CDP (Windows, signed in)
+│   ├── build-linux.sh                # AppImage, DEB and RPM on Ubuntu 24.04
 │   ├── xnow-flash-smoke-test.js      # Playwright/CDP scroll-flash measurement
 │   ├── xnow-screencast-flash-test.js # Per-frame CDP screencast analysis
 │   ├── tile-flip-diff.js             # Two-frame tile-flip diff used by the flash analysis
@@ -105,11 +106,11 @@ X-Now/
 │   └── diagnostics/                  # One-off probes and analysis helpers
 ├── docs/
 │   ├── BUILD_AND_FIXES.md          # Technical reference for all rendering fixes
-│   ├── RELEASE_PIPELINE.md         # GitHub Actions multi-platform release guide
+│   ├── RELEASE_PIPELINE.md         # Release steps: local Windows and Linux, macOS on GitHub
 │   ├── releases/                   # Per-version release notes and implementation records
 │   └── GITHUB_DESKTOP_PUBLISHING.md# Publishing guide using GitHub Desktop
 └── .github/
-    ├── workflows/release.yml       # Cross-platform release automation
+    ├── workflows/release.yml       # macOS release build (all platforms on request)
     └── PULL_REQUEST_TEMPLATE.md    # Template for Pull Requests
 ```
 
@@ -167,9 +168,9 @@ Every Pull Request must pass our complete verification chain before merging:
    cd src-tauri && cargo test --lib
    ```
    Covers launch configuration parsing, CSS color parsing, argument precedence, feature toggles, Settings validation, and the audio-session mute decisions.
-2. **JavaScript and UI Harnesses (104 + 98 + 52 Assertions) and Live Settings Suite**
+2. **JavaScript and UI Harnesses (104 + 99 + 52 Assertions) and Live Settings Suite**
    ```bash
-   npm run test:all            # Rust tests, contract harness (104), UI harness (98), Downloader (52)
+   npm run test:all            # Rust tests, contract harness (104), UI harness (99), Downloader (52)
    npm run test:live           # Windows only: drives the built exe; closes X-Now and restores settings.json
    ```
    Validates page-side contracts: pause/resume idempotency, media candidate resolution, video mount guard behaviors, theme reporting strings, and the Settings sheet.

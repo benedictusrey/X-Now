@@ -40,9 +40,9 @@ Media saving is opt-in and local. Downloads go only to `Downloads\X-Now` (or you
 
 ## 🧪 Security-Conscious Development
 
-- Rust + Tauri v2 with a minimal dependency set; the only Windows-specific dependency is target-gated and used solely for the audio-session mute guarantee.
+- Rust + Tauri v2 with a minimal dependency set; the only Windows-specific dependency is target-gated and used for the audio-session mute, page sleep and blocking app-launch links.
 - Repository checks cover Rust formatting and unit tests, the JavaScript contract and UI harnesses (`npm run test:all`), and the live Settings suite (`npm run test:live`, Windows).
-- Release builds are built through GitHub Actions (`.github/workflows/release.yml`) and published through GitHub Releases. Each release artifact ships native installers with verified SHA-256 (`SHA256SUMS.txt`) manifests.
+- Windows and Linux packages are built on the maintainer's PC and the macOS package on GitHub Actions, all from the same commit. They are published through GitHub Releases with one `SHA256SUMS.txt`.
 
 ## Release authenticity
 

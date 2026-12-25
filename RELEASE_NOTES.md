@@ -6,7 +6,7 @@ A window without a title bar, a new Downloader that reads any post you can see, 
 
 ## What's new
 
-- **X-Now title bar:** X fills the whole window. Minimize, Maximize and Close sit in the top right corner, the empty top edge moves the window, and a double click on it maximizes. Settings can bring the Windows title bar back. If a page cannot draw the buttons, for example without a network, the system title bar returns by itself.
+- **X-Now title bar:** X fills the whole window. Minimize, Maximize and Close sit in the top right corner, the empty top edge moves the window, and a double click on it maximizes. Settings can bring the system title bar back. If a page cannot draw the buttons, for example without a network, the system title bar returns by itself.
 - **New X-Now Downloader:** one link field, a large preview with a filmstrip, and every quality in view with its dimensions and approximate size. Downloads show real progress, and a failure says why and offers *Try again*.
 - **Any post you can see:** the Downloader reads the post through X's own page, with your session. Links work in every common form, also inside other text, without `https://`, or as a bare number. Quoted posts, 4K video and posts without media are handled.
 - **New Settings and About:** one centred window with seven sections, live values in the list, and a 24-hour ruler for Quiet hours.

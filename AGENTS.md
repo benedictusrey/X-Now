@@ -65,7 +65,7 @@ The following core systems have been iteratively refined and battle-tested. AI a
 Before committing or recommending changes, all agents must run:
 - `cd src-tauri && cargo test --lib` (72/72 unit tests passing).
 - `node scripts/verify-xnow-helpers.js` (104/104 contract assertions passing).
-- `node scripts/verify-xnow-ui.js` (98/98 UI assertions passing).
+- `node scripts/verify-xnow-ui.js` (99/99 UI assertions passing).
 - `node scripts/verify-xnow-downloader.js` (52/52 Downloader assertions passing).
 - `cargo fmt --all -- --check` & `cargo check`.
 

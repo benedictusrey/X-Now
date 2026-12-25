@@ -488,6 +488,9 @@ async function main() {
     press(frame.document.querySelector('main'), 1);
     assert(drags() === 1, 'the page body, X\'s links and the resize edge do not');
     // X rebuilds its page while it starts: unknown nodes go, and <html> loses its class.
+    frame.document.body.style.backgroundColor = 'rgb(255, 255, 255)';
+    frame.window.__xnowReportThemeBackground();
+    frame.document.documentElement.removeAttribute('data-xnow-theme');
     frame.window.__xnowSettings.focusLayout = true;
     frame.document.querySelector('.xnow-frame').remove();
     frame.document.documentElement.removeAttribute('data-xnow-borderless');
@@ -496,6 +499,7 @@ async function main() {
     assert(frame.document.querySelectorAll('.xnow-frame button').length === 3
       && frame.document.documentElement.hasAttribute('data-xnow-borderless'), 'the window buttons survive X rebuilding its page');
     assert(frame.document.documentElement.hasAttribute('data-xnow-focus'), 'and so does the calm layout');
+    assert(frame.document.documentElement.dataset.xnowTheme === 'light', 'and so does the light theme of the buttons and Settings');
     frame.window.__xnowSetFrame(false);
     press(frame.document.querySelector('main'), 12);
     assert(drags() === 1, 'nothing drags when Windows draws the title bar');

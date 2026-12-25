@@ -1,6 +1,6 @@
-# X-Now — Build & Rendering-Fix Guide (v2.5.0)
+# X-Now — Build & Rendering-Fix Guide
 
-> **Current release: v2.5.0.** The release process has changed (manual dispatch, one universal installer per platform). See [`RELEASE_PIPELINE.md`](RELEASE_PIPELINE.md) and [`releases/X-Now_v2.5.0-record.md`](releases/X-Now_v2.5.0-record.md). The rendering-fix content below still applies.
+> **Current release: v2.7.0.** Build and publish a release with [`RELEASE_PIPELINE.md`](RELEASE_PIPELINE.md). The rendering fixes below still apply.
 
 > **Read this file before touching `src-tauri/src/lib.rs`, `src-tauri/src/tray.rs`, `frontend/x-tools.js`, or building any installer.**
 > It documents the rendering, window and audio fixes from v2.1.0 to v2.5.0 (bleached screen, black flash bands, scroll flashing, sign-in windows, foreground sound, Task Manager icon, Settings), exactly how each works, how to build, and how to verify nothing regressed.
@@ -12,7 +12,7 @@
 
 1. **Sync icons before ANY build**: `src-tauri/icons/` must be byte-identical to root `icons/`. The release workflow does this every build; local builds must too (see §4). Skipping this shipped stale icons once already.
 2. **Never bypass `build.rs`**: it (a) watches the bundle icons so icon changes recompile the Windows resource, and (b) registers the app commands in the ACL manifest — without the manifest, Tauri silently rejects every `invoke` from `https://x.com` and ALL media saving dies.
-3. **Run the full verification chain** (§5) after every change: `cargo test --lib`, `node --check frontend/x-tools.js`, `scripts/verify-xnow-helpers.js` (104 assertions), `scripts/verify-xnow-ui.js` (98), `scripts/verify-xnow-downloader.js` (52). All must be green before bundling.
+3. **Run the full verification chain** (§5) after every change: `cargo test --lib`, `node --check frontend/x-tools.js`, `scripts/verify-xnow-helpers.js` (104 assertions), `scripts/verify-xnow-ui.js` (99), `scripts/verify-xnow-downloader.js` (52). All must be green before bundling.
 4. **Never hardcode the webview background color again**: it must stay theme-adaptive (`XNOWBG` protocol, §3.2). A pinned color is what turned the old white flash into a black flash.
 5. **Keep the launch-arg toggles orthogonal and order-independent** (`--no-occlusion-fix`, `--no-gpu-video-overlays-fix`, `--webview-default`, `--webview-args`, `--webview-diagnostics`). They are the supported way to bisect rendering regressions — do not remove or reorder their resolution logic in `resolve_launch_config()`.
 
@@ -28,8 +28,8 @@ X-Now/                          ← repository root (main checkout)
 │                                  media saving bridge, theme reporter (XNOWBG), toasts, About overlay
 ├── src-tauri/
 │   ├── build.rs                ← icon rerun-if-changed + ACL command manifest (rule 2)
-│   ├── tauri.conf.json         ← productName "X-Now", version "2.5.0", bundle config
-│   ├── Cargo.toml              ← version "2.5.0" (release pipeline asserts both match)
+│   ├── tauri.conf.json         ← productName "X-Now", version, bundle config
+│   ├── Cargo.toml              ← version (the release pipeline asserts both match)
 │   ├── icons/                  ← BUNDLE icon set — must mirror root icons/ (rule 1)
 │   └── src/
 │       ├── lib.rs              ← app core: LaunchConfig resolution, window builder, XNOWBG
@@ -41,15 +41,16 @@ X-Now/                          ← repository root (main checkout)
 │       └── webview_sleep.rs    ← WebView2 page sleep while hidden (Windows)
 ├── scripts/
 │   ├── verify-xnow-helpers.js  ← jsdom harness: 104 assertions over x-tools.js contracts
-│   ├── verify-xnow-ui.js       ← jsdom harness: 98 assertions over the UI and Settings sheet
-│   ├── verify-xnow-settings-live.js ← live CDP suite: 172 checks on the built exe (Windows)
+│   ├── verify-xnow-ui.js       ← jsdom harness: 99 assertions over the UI and Settings window
+│   ├── verify-xnow-settings-live.js ← live CDP suite on the built exe (Windows, signed in)
+│   ├── build-linux.sh          ← AppImage, DEB and RPM on Ubuntu 24.04
 │   ├── xnow-flash-smoke-test.js← Playwright/CDP scroll-flash measurement on the REAL exe
 │   └── diagnostics/            ← one-off probes (not run by npm scripts)
 ├── docs/BUILD_AND_FIXES.md     ← this file
 ├── icons/                      ← SOURCE OF TRUTH icon set (HD)
 ├── dist/                       ← release builds: X-Now_vX.Y.Z.exe, checksums.txt, installers/ (git-ignored)
 ├── CHANGELOG.md / README.md / RELEASE_NOTES.md / SECURITY.md / CONTRIBUTING.md / AGENTS.md
-└── docs/RELEASE_PIPELINE.md    ← GitHub Actions release build guide
+└── docs/RELEASE_PIPELINE.md    ← release steps: local Windows and Linux, macOS on GitHub
 ```
 
 Key implementation facts agents must know:
@@ -130,6 +131,10 @@ After 2.2/2.3/2.5 the user STILL saw occasional shocking flashes while scrolling
 - **Settings store (`settings.rs`).** camelCase JSON with `#[serde(default)]`, so older files load with defaults. `apply_patch` validates each value. Writes go to `settings.json.tmp`, then rename over `settings.json`. A corrupt file is kept as `settings.json.bad`. `update_settings` refuses `launchAtLogin`; only the tray changes it.
 - **Task Manager icon (`set_big_window_icon`).** Tao applies `.icon(...)` to the small icon only. The function sends `WM_SETICON` with `ICON_BIG`, loaded from the exe's icon group (resource ID 32512). Check it live: `WM_GETICON` with `ICON_BIG` must not return 0.
 - **Sign-in popups (`classify_new_window`).** Whole-host matching decides between SignIn, MainWindow, External and Allow. Full rules: [`releases/X-Now_v2.5.0-record.md`](releases/X-Now_v2.5.0-record.md) §3.2.
+
+### 2.8 X rebuilds its page at launch (v2.7.0)
+
+About 0.4 seconds after loading, X replaces its whole page. Nodes it does not know are dropped, and `<html>` loses **every** attribute, also ours. `x-frame.js` watches for this, puts the window buttons back and sends `xnow:page-rebuilt`. Any script that marks `<html>` or adds nodes must listen to that event and apply its state again.
 
 ---
 
@@ -294,4 +299,4 @@ Verified at build time: 41 Rust tests, 94/94 contract assertions, 80/80 UI asser
 2. §4 verification chain green (unit + harness + smoke test + log lines).
 3. Replace `dist/X-Now_vX.Y.Z.exe` with the verified exe; regenerate `dist/checksums.txt` and the §6 hash table.
 4. `CHANGELOG.md` / `RELEASE_NOTES.md` / `README.md` updated; version identical in `tauri.conf.json`, `Cargo.toml`, `Cargo.lock` (the release pipeline hard-asserts this).
-5. Commit and push to `main`. Then start the Release workflow from GitHub Actions (manual dispatch; see `RELEASE_PIPELINE.md`). The workflow does not run on tags; publishing the draft creates the tag.
+5. Commit, then follow the release steps in `RELEASE_PIPELINE.md`. Nothing builds on a push or a tag; publishing the draft creates the tag.

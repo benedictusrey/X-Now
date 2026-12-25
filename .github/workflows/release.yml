@@ -7,6 +7,9 @@
 # macOS runner (billed at 10x Linux) runs only when someone asks for a release.
 # Run it from Actions > Release > Run workflow, on the branch that holds the
 # release commit. The job stops early if the versions or release notes do not match.
+#
+# By default only the macOS DMG is built here. The Windows and Linux files are built
+# on the maintainer's PC and merged with it (docs/RELEASE_PIPELINE.md).
 
 name: Release
 
@@ -18,8 +21,16 @@ on:
         required: true
         default: 'v2.7.0'
         type: string
+      platforms:
+        description: 'macos: only the DMG, to merge with local Windows and Linux files. all: every file.'
+        required: true
+        default: 'macos'
+        type: choice
+        options:
+          - macos
+          - all
       publish_release:
-        description: 'Create a DRAFT GitHub Release with the verified assets'
+        description: 'With all: create a DRAFT GitHub Release with the verified assets'
         required: true
         default: true
         type: boolean
@@ -84,6 +95,7 @@ jobs:
   build-linux:
     name: Linux x64 (AppImage, DEB, RPM)
     needs: version
+    if: ${{ inputs.platforms == 'all' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -259,6 +271,7 @@ jobs:
   build-windows:
     name: Windows x64 (setup, MSI, portable)
     needs: version
+    if: ${{ inputs.platforms == 'all' }}
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -327,7 +340,7 @@ jobs:
   publish:
     name: Create draft GitHub Release
     needs: [version, build-linux, build-macos, build-windows]
-    if: ${{ inputs.publish_release }}
+    if: ${{ inputs.publish_release && inputs.platforms == 'all' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     permissions:

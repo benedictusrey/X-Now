@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A native desktop client for <a href="https://x.com">X (formerly Twitter)</a></strong><br/>
-  Built with <a href="https://tauri.app">Tauri v2</a> + Rust · WebView2 (Windows) · WebKit (macOS, Linux)
+  Built with <a href="https://tauri.app">Tauri v2</a> + Rust · WebView2 (Windows) · WKWebView (macOS) · WebKitGTK (Linux)
 </p>
 
 <p align="center">
@@ -62,7 +62,7 @@ Every change is in the [changelog](CHANGELOG.md).
 
 | Area | v2.6.0 | v2.7.0 |
 |---|---|---|
-| **Window** | Windows title bar | X fills the window, with Minimize, Maximize and Close in its corner. Settings brings the title bar back |
+| **Window** | Windows title bar | X fills the window, with Minimize, Maximize and Close in its corner. Settings brings the system title bar back |
 | **Downloader** | Pasted links failed, because X closed the public addresses | Reads any post you can see through X's own page. Shows every quality with its size, and real progress |
 | **Settings and About** | A sheet beside X's sidebar, and a separate About card | One centred window with seven sections, and a 24-hour ruler for Quiet hours |
 | **Launch and sign-in** | Dark flash in light themes, X-Now's buttons over the login page | Opens in your last theme's colour, and keeps the login page clear |
@@ -116,7 +116,7 @@ Open Settings with the X-Now button beside X's logo, or from the tray.
 
 ### Windows
 
-1. Install the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if it is missing.
+1. On Windows 10, install the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if it is missing. Windows 11 has it.
 2. Run the setup file, or run the portable file without installing.
 3. Sign in on X's page inside the app. Your session stays on this computer, and you can reopen X-Now later without signing in again.
 
@@ -129,7 +129,7 @@ Open Settings with the X-Now button beside X's logo, or from the tray.
 ### Linux
 
 1. For the AppImage, run `chmod +x X-Now_2.7.0_amd64.AppImage`, then run it. For the `.deb` or `.rpm`, use your package installer.
-2. You need the WebKitGTK 4.1 runtime. On Debian and Ubuntu, install `libwebkit2gtk-4.1-0`.
+2. The AppImage brings its own web engine. The `.deb` and `.rpm` install WebKitGTK 4.1 through your package manager.
 3. Sign in on X's page inside the app.
 
 ---
@@ -168,13 +168,27 @@ To read a pasted link, X-Now opens the post in a hidden X page with your own ses
 
 ---
 
+## How It Runs
+
+X-Now is one Rust + Tauri app on every system. It uses the web engine of the system instead of bundling a browser, which keeps the Windows installer under 3 MB.
+
+| System | Page engine | Where it comes from |
+|---|---|---|
+| Windows | WebView2 | Part of Windows 11. Windows 10 may need [Microsoft's installer](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) |
+| macOS | WKWebView | Part of macOS |
+| Linux | WebKitGTK 4.1 | Inside the AppImage. The .deb and .rpm install it through your package manager |
+
+WebView2 exists only for Windows, so macOS and Linux use their own engine.
+
+---
+
 ## Build and Test
 
 Install [Node.js](https://nodejs.org/), [Rust](https://rustup.rs/), and run these from the repository root:
 
 ```sh
 npm install                 # once: jsdom and playwright-core for the test harnesses
-npm run test:all            # Rust tests (72), helpers (104), UI (98), Downloader (52)
+npm run test:all            # Rust tests (72), helpers (104), UI (99), Downloader (52)
 
 cd src-tauri && cargo fmt --all -- --check && cargo check && cd ..
 npx --yes @tauri-apps/cli@2.11.5 build --bundles nsis,msi   # add --no-bundle for the exe only

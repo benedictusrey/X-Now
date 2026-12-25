@@ -1,33 +1,64 @@
-# X-Now Release Pipeline (GitHub Actions)
+# X-Now Release Pipeline
 
-This is the current release process. It builds one universal installer per platform, verifies every file, and creates a **draft** GitHub Release for you to review and publish.
+Windows and Linux files are built on the maintainer's PC. The macOS file is built on GitHub Actions, because Apple's tools run only on a Mac. All seven files then go into one **draft** GitHub Release with one `SHA256SUMS.txt`.
 
-The workflow is [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+| Files | Built on | Page engine |
+|---|---|---|
+| Windows setup, MSI, portable | Windows 11 | WebView2 |
+| Linux AppImage, DEB, RPM | Ubuntu 24.04 in WSL 2 | WebKitGTK 4.1 |
+| macOS universal DMG | GitHub Actions, `macos-15` | WKWebView |
 
-## When it runs
+## Release steps
 
-**Manual only.** Start it from **Actions → Release → Run workflow**. A tag push does not start a build. This keeps the macOS runner (billed at 10× Linux minutes) from running by accident.
+Run the checks under *Before you start a release* first, and commit everything. Every file must come from the same commit.
 
-## Inputs
+### 1. Windows
+
+```powershell
+npx --yes @tauri-apps/cli@2.11.5 build --ci --bundles nsis,msi
+```
+
+### 2. Linux
+
+Use Ubuntu 24.04, not a rolling distribution such as Arch. A program built against a newer glibc does not start on older systems. The packages to install are in `build-linux` in the workflow.
+
+```bash
+bash scripts/build-linux.sh
+```
+
+The script builds the three packages, removes libraries from the AppImage that clash with the user's system, and writes the results to `dist/installers/vX.Y.Z/`.
+
+### 3. macOS
+
+```bash
+gh workflow run release.yml --ref <release branch> -f release_tag=vX.Y.Z -f platforms=macos
+gh run download <run id> --dir dist/installers/vX.Y.Z
+```
+
+### 4. Merge and draft
+
+```bash
+cd dist/installers/vX.Y.Z && sha256sum X-Now_* > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt
+gh release create vX.Y.Z --draft --target <release commit> --title "X-Now X.Y.Z" --notes-file ../../../docs/releases/X-Now_vX.Y.Z.md X-Now_* SHA256SUMS.txt
+```
+
+## The workflow
+
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) is **manual only**. A push or a tag never starts it.
 
 | Input | Example | Meaning |
 |---|---|---|
-| `release_tag` | `v2.7.0` | The release tag. It must equal the version in every manifest (see below). |
-| `publish_release` | `true` | `true` creates a **draft** GitHub Release with the verified assets. `false` only builds and keeps the artifacts. |
+| `release_tag` | `v2.7.0` | The release tag. It must equal the version in every manifest. |
+| `platforms` | `macos` | `macos` builds only the DMG (default). `all` builds every file on GitHub. |
+| `publish_release` | `true` | Only with `all`: creates the draft release from the run. |
 
-Run it on the branch that holds the release commit (normally `main`, or the release branch before it is merged).
-
-## Jobs
-
-| Job | Runner | Output | Notes |
-|---|---|---|---|
-| `version` | `ubuntu-22.04` | none (outputs the version and the notes path) | Stops the run early if anything disagrees. |
-| `build-windows` | `windows-latest` | NSIS setup `.exe`, WiX `.msi`, portable `.exe` | Windows 10/11 x64. Requires WebView2. |
-| `build-macos` | `macos-15` | Universal `.dmg` (`arm64` + `x86_64`) | One DMG for Apple Silicon and Intel. `lipo` checks both slices. |
-| `build-linux` | `ubuntu-22.04` | `.AppImage`, `.deb`, `.rpm` | x64. The AppImage runs on most distributions without installing. |
-| `publish` | `ubuntu-22.04` | Draft GitHub Release and `SHA256SUMS.txt` | Runs only when `publish_release` is `true`. |
-
-The three build jobs run in parallel after `version` passes.
+| Job | Runner | Runs with |
+|---|---|---|
+| `version` | `ubuntu-22.04` | always |
+| `build-macos` | `macos-15` | always |
+| `build-windows` | `windows-latest` | `all` |
+| `build-linux` | `ubuntu-24.04` | `all` |
+| `publish` | `ubuntu-22.04` | `all` with `publish_release` |
 
 ## What `version` checks
 
@@ -60,11 +91,11 @@ npm run test:all
 
 Also confirm that `icons/` and `src-tauri/icons/` are identical. Every build job checks this byte for byte and fails if they differ.
 
-Commit the release (notes, manifests, icons), push it to `main`, and then start the workflow. Do not create the tag before the draft is verified; publishing creates it (see After the run).
+Do not create the tag by hand. Publishing the draft creates it.
 
 ## Release assets
 
-When every job succeeds, `publish` attaches these files to the draft release. Names use the version from `release_tag`, shown here for `2.7.0`:
+The draft holds these files, shown here for `2.7.0`:
 
 ```text
 X-Now_2.7.0_windows_x64-setup.exe       Windows NSIS installer
@@ -76,8 +107,6 @@ X-Now_2.7.0_amd64.deb                   Debian and Ubuntu package
 X-Now_2.7.0_x86_64.rpm                  Fedora, RHEL and openSUSE package
 SHA256SUMS.txt                          SHA-256 for all seven files above
 ```
-
-`SHA256SUMS.txt` is written and checked with `sha256sum -c` before the release is created. The job stops if any expected file is missing.
 
 ## Verifying a download
 
@@ -97,16 +126,15 @@ shasum -a 256 -c SHA256SUMS.txt
 
 Compare the printed hash with `SHA256SUMS.txt`, or let the checker print `OK` for each file.
 
-## After the run
+## Publish
 
-1. Open **Releases** on the repository. The draft **X-Now 2.7.0** has the assets and the notes from `docs/releases/X-Now_v2.7.0.md`.
-2. Check the notes and the asset list.
-3. Publish the release yourself. Publishing is a manual step.
-4. Publishing creates the tag `vX.Y.Z` on the commit `main` points to. Before you publish, confirm `main` still points to the release commit. Pushing a `v*` tag does **not** start this workflow.
+1. Open **Releases** on the repository and check the notes and the eight files of the draft.
+2. Publish it yourself. This creates the tag on the release commit.
+3. Merge the release branch into `main`, so the links in the README match.
 
 ## Costs
 
-macOS runner minutes are billed at 10× Linux minutes. One full run uses one macOS job. Keep `publish_release` as `true` only when the run is meant to create the draft.
+macOS minutes count 10× Linux minutes on private repositories. A macOS build takes about 5 minutes. GitHub does not charge for standard runners on public repositories.
 
 ## Not included
 

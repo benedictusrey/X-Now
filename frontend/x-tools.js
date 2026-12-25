@@ -1867,10 +1867,11 @@
       // X's signed-out pages colour the root and leave the body transparent.
       const rgb = solidColour(document.body) || solidColour(document.documentElement);
       if (!rgb) return;
+      // Also for a known colour: X strips the mark from <html> when it rebuilds its page.
+      applyPageTheme(...rgb);
       const key = rgb.join(",");
       if (key === _xnowLastThemeKey) return;
       _xnowLastThemeKey = key;
-      applyPageTheme(...rgb);
       document.title = "XNOWBG:" + key;
     } catch (error) {
       console.warn("X-Now theme report failed:", error);
@@ -1878,15 +1879,17 @@
   }
   // X sets its theme through attributes on the root and the body, so a change is
   // reported in the same frame. The slow tick catches a stylesheet that arrives late.
+  const themeWatcher = new MutationObserver(() => reportThemeBackground(false));
   function watchTheme() {
+    if (!document.body) return;
     reportThemeBackground(false);
-    const watcher = new MutationObserver(() => reportThemeBackground(false));
     const attributes = { attributes: true, attributeFilter: ["class", "style", "data-theme"] };
-    watcher.observe(document.documentElement, attributes);
-    watcher.observe(document.body, attributes);
+    themeWatcher.observe(document.documentElement, attributes);
+    themeWatcher.observe(document.body, attributes);
   }
   if (document.body) watchTheme();
   else document.addEventListener("DOMContentLoaded", watchTheme, { once: true });
+  window.addEventListener("xnow:page-rebuilt", watchTheme); // the body may be a new one
   window.addEventListener("load", () => reportThemeBackground(false), { once: true });
   setInterval(() => reportThemeBackground(false), 5000);
 

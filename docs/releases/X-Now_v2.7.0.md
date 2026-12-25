@@ -16,7 +16,7 @@ Choose the file for your system from the [v2.7.0 release assets](https://github.
 | Debian, Ubuntu | [X-Now_2.7.0_amd64.deb](https://github.com/benedictusrey/X-Now/releases/download/v2.7.0/X-Now_2.7.0_amd64.deb) | `sudo apt install ./X-Now_2.7.0_amd64.deb` |
 | Fedora, RHEL, openSUSE | [X-Now_2.7.0_x86_64.rpm](https://github.com/benedictusrey/X-Now/releases/download/v2.7.0/X-Now_2.7.0_x86_64.rpm) | Open it with your package installer |
 
-**Requirements:** Windows needs the Microsoft Edge WebView2 Runtime (install it from Microsoft if it is missing). Linux needs the WebKitGTK 4.1 runtime. Audio extraction (`.m4a`), HLS stream remuxing, and GIF conversion use `ffmpeg` when installed on `PATH`.
+**Requirements:** Windows needs the Microsoft Edge WebView2 Runtime, which Windows 11 includes. macOS needs nothing more. On Linux, the AppImage brings its own web engine, and the `.deb` and `.rpm` install WebKitGTK 4.1 through your package manager. Audio extraction (`.m4a`), HLS stream remuxing, and GIF conversion use `ffmpeg` when installed on `PATH`.
 
 ### Verify your download
 
@@ -26,7 +26,7 @@ Choose the file for your system from the [v2.7.0 release assets](https://github.
 
 ## What's new
 
-- **X-Now title bar:** X fills the whole window. Minimize, Maximize and Close sit in the top right corner, the empty top edge moves the window, and a double click on it maximizes. Settings can bring the Windows title bar back. If a page cannot draw the buttons, for example without a network, the system title bar returns by itself.
+- **X-Now title bar:** X fills the whole window. Minimize, Maximize and Close sit in the top right corner, the empty top edge moves the window, and a double click on it maximizes. Settings can bring the system title bar back. If a page cannot draw the buttons, for example without a network, the system title bar returns by itself.
 - **New X-Now Downloader:** one link field, a large preview with a filmstrip, and every quality in view with its dimensions and approximate size. Downloads show real progress, and a failure says why and offers *Try again*.
 - **Any post you can see:** the Downloader reads the post through X's own page, with your session. Links work in every common form, also inside other text, without `https://`, or as a bare number. Quoted posts, 4K video and posts without media are handled.
 - **New Settings and About:** one centred window with seven sections, live values in the list, and a 24-hour ruler for Quiet hours.

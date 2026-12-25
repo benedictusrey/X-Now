@@ -9,7 +9,7 @@ All notable changes to **X-Now** are documented here. The format follows [Keep a
 Download guide: [`docs/releases/X-Now_v2.7.0.md`](docs/releases/X-Now_v2.7.0.md)
 
 ### 🚀 Added
-- **X-Now title bar:** X fills the whole window. Minimize, Maximize and Close sit in the top right corner, the empty top edge moves the window, and a double click on it maximizes. Settings can bring the Windows title bar back. If a page cannot draw the buttons, for example without a network, the system title bar returns by itself.
+- **X-Now title bar:** X fills the whole window. Minimize, Maximize and Close sit in the top right corner, the empty top edge moves the window, and a double click on it maximizes. Settings can bring the system title bar back. If a page cannot draw the buttons, for example without a network, the system title bar returns by itself.
 - **New X-Now Downloader:** one link field, a large preview with a filmstrip, and every quality in view with its dimensions and approximate size. Downloads show real progress, and a failure says why and offers *Try again*.
 - **Any post you can see:** the Downloader reads the post through X's own page, with your session. Links work in every common form, also inside other text, without `https://`, or as a bare number. Quoted posts, 4K video and posts without media are handled.
 - **New Settings and About:** one centred window with seven sections, live values in the list, and a 24-hour ruler for Quiet hours.
@@ -20,6 +20,7 @@ Download guide: [`docs/releases/X-Now_v2.7.0.md`](docs/releases/X-Now_v2.7.0.md)
 - About is a section of Settings. `frontend/x-about.js` is gone.
 - `save_post_media` replaces `submit_downloader_probe`, so *Save video* in the page uses the same engine as the Downloader. `window_control` is new.
 - The unused `capabilities/default.json` is gone.
+- The release workflow builds only the macOS file by default. Windows and Linux files are built locally and merged with it.
 
 ### 🔧 Fixed
 - Pasted links failed for every kind of post, because the public addresses X-Now used no longer answer.
