@@ -6,7 +6,7 @@ Windows and Linux files are built on the maintainer's PC. The macOS file is buil
 |---|---|---|
 | Windows setup, MSI, portable | Windows 11 | WebView2 |
 | Linux AppImage, DEB, RPM | Ubuntu 24.04 in WSL 2 | WebKitGTK 4.1 |
-| macOS universal DMG | GitHub Actions, `macos-15` | WKWebView |
+| macOS universal DMG | GitHub Actions, `macos-15-intel` | WKWebView |
 
 ## Release steps
 
@@ -55,7 +55,7 @@ gh release create vX.Y.Z --draft --target <release commit> --title "X-Now X.Y.Z"
 | Job | Runner | Runs with |
 |---|---|---|
 | `version` | `ubuntu-22.04` | always |
-| `build-macos` | `macos-15` | always |
+| `build-macos` | `macos-15-intel` | always |
 | `build-windows` | `windows-latest` | `all` |
 | `build-linux` | `ubuntu-24.04` | `all` |
 | `publish` | `ubuntu-22.04` | `all` with `publish_release` |
