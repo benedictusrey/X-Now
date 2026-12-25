@@ -66,6 +66,11 @@ pub struct Settings {
     pub focus_layout: bool,
     /// Unmute feed and opened videos while X-Now is the focused, visible window.
     pub unmute_when_active: bool,
+    /// Draw X-Now's own title bar buttons instead of the system frame.
+    pub borderless: bool,
+    /// X's page colour from the last run, so the next launch starts on it.
+    /// Native only: the page cannot patch it.
+    pub page_background: Option<[u8; 3]>,
     pub history: Vec<SavedItem>,
 }
 
@@ -87,6 +92,8 @@ impl Default for Settings {
             quiet_end: 7 * 60,
             focus_layout: false,
             unmute_when_active: true,
+            borderless: true,
+            page_background: None,
             history: Vec::new(),
         }
     }
@@ -120,6 +127,7 @@ pub fn apply_patch(current: &Settings, patch: &Map<String, Value>) -> Result<Set
             "cobaltFallback" => next.cobalt_fallback = want_bool(key, value)?,
             "focusLayout" => next.focus_layout = want_bool(key, value)?,
             "unmuteWhenActive" => next.unmute_when_active = want_bool(key, value)?,
+            "borderless" => next.borderless = want_bool(key, value)?,
             "feedVolume" => next.feed_volume = want_int(key, value, 0, 100)? as u8,
             "standaloneVolume" => next.standalone_volume = want_int(key, value, 0, 100)? as u8,
             "zoomPercent" => next.zoom_percent = want_int(key, value, 50, 300)? as u16,
@@ -187,32 +195,47 @@ fn write_file(file: &Path, settings: &Settings) {
         let _ = fs::create_dir_all(parent);
     }
     let temp = file.with_extension("json.tmp");
-    if fs::write(&temp, &json).is_ok() && fs::rename(&temp, file).is_err() {
-        let _ = fs::remove_file(&temp);
-        if fs::write(file, &json).is_err() {
-            eprintln!("[X-Now] Could not save settings to {}", file.display());
+    if fs::write(&temp, &json).is_ok() && fs::rename(&temp, file).is_ok() {
+        return;
+    }
+    let _ = fs::remove_file(&temp);
+    if let Err(error) = fs::write(file, &json) {
+        eprintln!(
+            "[X-Now] Could not save settings to {}: {error}",
+            file.display()
+        );
+    }
+}
+
+/// Reads the settings file, and says whether it is safe to write to. A corrupt
+/// file is kept beside as `settings.json.bad`. A file that exists but cannot be
+/// read (a lock, a permission) is left alone, so this run's defaults never
+/// replace the saved settings.
+fn load(file: &Path) -> (Settings, bool) {
+    match fs::read_to_string(file) {
+        Ok(text) => match serde_json::from_str::<Settings>(&text) {
+            Ok(settings) => (sanitize(settings), true),
+            Err(error) => {
+                eprintln!("[X-Now] settings.json is damaged ({error}); using defaults");
+                let _ = fs::rename(file, file.with_extension("json.bad"));
+                (Settings::default(), true)
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Settings::default(), true),
+        Err(error) => {
+            eprintln!("[X-Now] settings.json cannot be read ({error}); changes will not be saved");
+            (Settings::default(), false)
         }
     }
 }
 
-/// Loads `settings.json` from `data_dir`. A missing or unreadable file keeps
-/// the defaults; a corrupt one is kept beside as `settings.json.bad`.
+/// Loads `settings.json` from `data_dir`.
 pub fn init(data_dir: &Path) {
     let file = data_dir.join(FILE_NAME);
-    let loaded = match fs::read_to_string(&file) {
-        Ok(text) => match serde_json::from_str::<Settings>(&text) {
-            Ok(settings) => sanitize(settings),
-            Err(error) => {
-                eprintln!("[X-Now] settings.json is unreadable ({error}); using defaults");
-                let _ = fs::rename(&file, file.with_extension("json.bad"));
-                Settings::default()
-            }
-        },
-        Err(_) => Settings::default(),
-    };
+    let (loaded, writable) = load(&file);
     let mut store = store();
     store.current = loaded;
-    store.file = Some(file);
+    store.file = writable.then_some(file);
 }
 
 pub fn get() -> Settings {
@@ -370,6 +393,67 @@ mod tests {
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back, s);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xnow-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn borderless_is_the_default_and_can_be_changed() {
+        assert!(Settings::default().borderless);
+        let next = apply_patch(&Settings::default(), &patch(json!({ "borderless": false })));
+        assert!(!next.unwrap().borderless);
+    }
+
+    #[test]
+    fn page_background_is_saved_but_the_page_cannot_patch_it() {
+        assert!(apply_patch(
+            &Settings::default(),
+            &patch(json!({ "pageBackground": [1, 2, 3] }))
+        )
+        .is_err());
+        let dir = temp_dir("bg");
+        let file = dir.join(FILE_NAME);
+        write_file(
+            &file,
+            &Settings {
+                page_background: Some([21, 32, 43]),
+                ..Settings::default()
+            },
+        );
+        assert_eq!(load(&file).0.page_background, Some([21, 32, 43]));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_overwritten() {
+        let dir = temp_dir("locked");
+        // A folder in the file's place fails to read, but not with NotFound.
+        let file = dir.join(FILE_NAME);
+        fs::create_dir_all(&file).unwrap();
+        assert!(!load(&file).1);
+        assert!(load(&dir.join("absent.json")).1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_are_saved_even_when_the_temp_file_cannot_be_written() {
+        let dir = temp_dir("temp-blocked");
+        let file = dir.join(FILE_NAME);
+        fs::create_dir_all(file.with_extension("json.tmp")).unwrap();
+        write_file(
+            &file,
+            &Settings {
+                feed_volume: 77,
+                ..Settings::default()
+            },
+        );
+        assert_eq!(load(&file).0.feed_volume, 77);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -34,9 +34,10 @@ fn main() {
             "open_downloader_window",
             "take_pending_downloader_context",
             "inspect_x_post",
-            "submit_downloader_probe",
+            "save_post_media",
             "download_post_selection",
             "save_post_text",
+            "window_control",
         ]),
     ))
     .expect("failed to run tauri-build");

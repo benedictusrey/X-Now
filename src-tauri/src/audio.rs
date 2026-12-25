@@ -3,10 +3,9 @@
 //! Brands this process tree's Core Audio sessions (Volume Mixer name and icon)
 //! and keeps them silent while the window is hidden. Windows remembers a mute
 //! per app, so a session muted while hidden can start muted on the next launch
-//! or after a crash. Once the window is visible again, X-Now clears those mutes:
-//! on the first visible sync after a hide (and on the start after a crash), and on
-//! sessions that appear while visible. A mute the user sets in the Volume Mixer
-//! while the window stays visible is respected. A marker file records that X-Now
+//! or after a crash. Once the window is visible again, X-Now lifts the mutes it set,
+//! all of them on the start after a crash, and those of sessions that appear while
+//! visible. A mute the user sets in the Volume Mixer stays. A marker file records that X-Now
 //! holds mutes, so a crash cannot leave the app silent on the next launch.
 
 use std::collections::HashSet;
@@ -56,18 +55,18 @@ enum Action {
     Keep,
 }
 
-/// The decision for one session. `transition` is true on the first visible sync
-/// after a hidden one. `is_new` is true for a session this process has not seen
+/// The decision for one session. `recovering` is true until the first visible sync
+/// after a run that ended while it held mutes. `is_new` is true for a session this process has not seen
 /// before. `ours` is true when X-Now muted the session itself.
-fn decide(mode: Mode, transition: bool, is_new: bool, muted: bool, ours: bool) -> Action {
+fn decide(mode: Mode, recovering: bool, is_new: bool, muted: bool, ours: bool) -> Action {
     match mode {
         // Hidden: silence what is audible. A session that is already muted stays as it is.
         Mode::Hidden if !muted => Action::Mute,
         Mode::Hidden => Action::Keep,
-        // Visible: clear a mute only where X-Now should not have one, right after hiding
-        // or on a session that just appeared. A mute set while the window stays visible
-        // is kept.
-        Mode::Visible if muted && (transition || is_new) => Action::Unmute,
+        // Visible: lift X-Now's own mutes, those a crash left behind, and the one
+        // Windows remembers for a session that just appeared. A mute the user set in
+        // the Volume Mixer is kept.
+        Mode::Visible if muted && (ours || recovering || is_new) => Action::Unmute,
         Mode::Visible => Action::Keep,
         // Release: lift only the mutes X-Now holds.
         Mode::Release if ours && muted => Action::Unmute,
@@ -83,8 +82,8 @@ struct Book {
     branded: HashSet<String>,
     marker: Option<PathBuf>,
     marker_on: bool,
-    /// The last reconcile hid the window. The next visible one is a transition.
-    was_hidden: bool,
+    /// The previous run ended while it held mutes, and they are not lifted yet.
+    recovering: bool,
 }
 
 fn book() -> MutexGuard<'static, Book> {
@@ -98,10 +97,9 @@ fn book() -> MutexGuard<'static, Book> {
 pub fn init(data_dir: &Path) {
     let marker = data_dir.join(MARKER_FILE);
     let mut book = book();
-    // A marker from a previous run means its mutes may still be set. Treat the start
-    // as a hidden window, so the first visible sync clears them.
-    book.was_hidden = marker.exists();
-    book.marker_on = book.was_hidden;
+    // A marker from a previous run means its mutes may still be set.
+    book.recovering = marker.exists();
+    book.marker_on = book.recovering;
     book.marker = Some(marker);
 }
 
@@ -228,8 +226,6 @@ unsafe fn sync_inner(mode: Mode) {
     };
     let tree = process_tree();
     let mut book = book();
-    // The first visible sync after a hidden one clears the mutes in the tree.
-    let transition = mode == Mode::Visible && book.was_hidden;
 
     let mut seen: HashSet<String> = HashSet::new();
     for i in 0..count {
@@ -269,7 +265,7 @@ unsafe fn sync_inner(mode: Mode) {
         }
         let ours = book.muted_by_us.contains(&id);
 
-        match decide(mode, transition, is_new, muted, ours) {
+        match decide(mode, book.recovering, is_new, muted, ours) {
             Action::Mute => {
                 if volume.SetMute(true, std::ptr::null()).is_ok() {
                     eprintln!("[X-Now] Audio: muted the app's session (window hidden)");
@@ -292,12 +288,10 @@ unsafe fn sync_inner(mode: Mode) {
         book.muted_by_us.clear();
     }
     // Recorded only after a successful enumeration, so a failed one is retried.
-    match mode {
-        Mode::Hidden => book.was_hidden = true,
-        Mode::Visible => book.was_hidden = false,
-        Mode::Release => {}
+    if mode == Mode::Visible {
+        book.recovering = false;
     }
-    let hold = !book.muted_by_us.is_empty();
+    let hold = book.recovering || !book.muted_by_us.is_empty();
     persist_marker(&mut book, hold);
 }
 
@@ -387,7 +381,20 @@ mod tests {
     }
 
     #[test]
-    fn the_first_visible_sync_after_hiding_clears_every_mute() {
+    fn showing_the_window_lifts_only_the_mutes_of_x_now() {
+        assert_eq!(
+            decide(Mode::Visible, false, false, true, true),
+            Action::Unmute
+        );
+        // Muted in the Volume Mixer by the user.
+        assert_eq!(
+            decide(Mode::Visible, false, false, true, false),
+            Action::Keep
+        );
+    }
+
+    #[test]
+    fn the_first_visible_sync_after_a_crash_clears_every_mute() {
         assert_eq!(
             decide(Mode::Visible, true, false, true, false),
             Action::Unmute
@@ -407,14 +414,6 @@ mod tests {
         assert_eq!(
             decide(Mode::Visible, false, true, true, false),
             Action::Unmute
-        );
-    }
-
-    #[test]
-    fn a_mute_set_while_visible_is_respected() {
-        assert_eq!(
-            decide(Mode::Visible, false, false, true, false),
-            Action::Keep
         );
     }
 

@@ -1,0 +1,277 @@
+{
+ "data": {
+  "tweet_result_by_rest_id": {
+   "result": {
+    "__isTweetResult": "Tweet",
+    "__typename": "Tweet",
+    "card": {
+     "__typename": "Card",
+     "id": "Q2FyZDpodHRwczovL3QuY28vVVNWU1ZjenBBMQ==",
+     "legacy": {
+      "__typename": "LegacyCard",
+      "binding_values": [
+       {
+        "key": "broadcast_url",
+        "value": {
+         "string_value": "https://x.com/i/broadcasts/2jPvlEMZvXygvj",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_width",
+        "value": {
+         "string_value": "3840",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_state",
+        "value": {
+         "string_value": "ENDED",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "site",
+        "value": {
+         "type": "USER",
+         "user_value": {
+          "id_str": "11348282"
+         }
+        }
+       },
+       {
+        "key": "broadcast_title",
+        "value": {
+         "string_value": "U.S. Spacewalk 102",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_source",
+        "value": {
+         "string_value": "LiveCms",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_orientation",
+        "value": {
+         "string_value": "0",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_id",
+        "value": {
+         "string_value": "2jPvlEMZvXygvj",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_thumbnail_small",
+        "value": {
+         "image_value": {
+          "height": 202,
+          "url": "https://pbs.twimg.com/card_img/2136178233699958784/14BSvTHT?format=jpg&name=386x202",
+          "width": 386
+         },
+         "type": "IMAGE"
+        }
+       },
+       {
+        "key": "broadcaster_twitter_id",
+        "value": {
+         "string_value": "11348282",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_height",
+        "value": {
+         "string_value": "2160",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_thumbnail_original",
+        "value": {
+         "image_value": {
+          "height": 2160,
+          "url": "https://pbs.twimg.com/card_img/2136178233699958784/14BSvTHT?format=jpg&name=orig",
+          "width": 3840
+         },
+         "type": "IMAGE"
+        }
+       },
+       {
+        "key": "broadcaster_username",
+        "value": {
+         "string_value": "NASA",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_media_key",
+        "value": {
+         "string_value": "28_2136054299079630848",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_thumbnail_x_large",
+        "value": {
+         "image_value": {
+          "height": 1152,
+          "url": "https://pbs.twimg.com/card_img/2136178233699958784/14BSvTHT?format=png&name=2048x2048_2_exp",
+          "width": 2048
+         },
+         "type": "IMAGE"
+        }
+       },
+       {
+        "key": "broadcaster_display_name",
+        "value": {
+         "string_value": "NASA",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_is_high_latency",
+        "value": {
+         "boolean_value": true,
+         "type": "BOOLEAN"
+        }
+       },
+       {
+        "key": "broadcast_thumbnail",
+        "value": {
+         "image_value": {
+          "height": 314,
+          "url": "https://pbs.twimg.com/card_img/2136178233699958784/14BSvTHT?format=jpg&name=600x314",
+          "width": 600
+         },
+         "type": "IMAGE"
+        }
+       },
+       {
+        "key": "broadcast_thumbnail_color",
+        "value": {
+         "type": "IMAGE_COLOR"
+        }
+       },
+       {
+        "key": "broadcast_media_id",
+        "value": {
+         "string_value": "2136054299079630848",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "card_url",
+        "value": {
+         "string_value": "https://t.co/USVSVczpA1",
+         "type": "STRING"
+        }
+       },
+       {
+        "key": "broadcast_thumbnail_large",
+        "value": {
+         "image_value": {
+          "height": 419,
+          "url": "https://pbs.twimg.com/card_img/2136178233699958784/14BSvTHT?format=jpg&name=800x419",
+          "width": 800
+         },
+         "type": "IMAGE"
+        }
+       }
+      ],
+      "name": "745291183405076480:broadcast",
+      "url": "https://t.co/USVSVczpA1"
+     }
+    },
+    "cashtag_attachments": [],
+    "core": {
+     "user_results": {
+      "id": "VXNlclJlc3VsdHM6MTEzNDgyODI=",
+      "result": {
+       "__typename": "User",
+       "core": {
+        "name": "NASA",
+        "screen_name": "NASA"
+       },
+       "id": "VXNlcjoxMTM0ODI4Mg==",
+       "parody_commentary_fan_label": "None",
+       "profile_image_shape": "Square",
+       "rest_id": "11348282",
+       "super_follow_eligible": false
+      }
+     }
+    },
+    "details": {
+     "cashtag_entities": [],
+     "created_at_ms": 1798110035000,
+     "display_text_range": [
+      0,
+      216
+     ],
+     "full_text": "LIVE: Watch as @astro_anil and @astro_kutryk go for a spacewalk to begin replacing one of the @Space_Station’s two external cooling loops, which help regulate temperatures on the orbiting lab. https://t.co/USVSVczpA1",
+     "hashtag_entities": [],
+     "smarttags": []
+    },
+    "id": "VHdlZXQ6MjEzNjA1NDQyMzI4MTQwNjA2OQ==",
+    "legacy": {
+     "entities": {
+      "urls": [
+       {
+        "expanded_url": "https://x.com/i/broadcasts/2jPvlEMZvXygvj"
+       }
+      ]
+     },
+     "lang": "en",
+     "possibly_sensitive": false
+    },
+    "media_entities2": [],
+    "mention_entities": [
+     {
+      "id_str": "1456357980216066048",
+      "indices": [
+       15,
+       26
+      ],
+      "screen_name": "astro_anil"
+     },
+     {
+      "id_str": "798240312908910593",
+      "indices": [
+       31,
+       44
+      ],
+      "screen_name": "Astro_Kutryk"
+     },
+     {
+      "id_str": "1451773004",
+      "indices": [
+       94,
+       108
+      ],
+      "screen_name": "Space_Station"
+     }
+    ],
+    "rest_id": "2136054423281406069",
+    "url_entities": [
+     {
+      "__typename": "UrlsEntity",
+      "display_url": "x.com/i/broadcasts/2…",
+      "expanded_url": "https://x.com/i/broadcasts/2jPvlEMZvXygvj",
+      "indices": [
+       193,
+       216
+      ],
+      "url": "https://t.co/USVSVczpA1"
+     }
+    ]
+   }
+  }
+ }
+}

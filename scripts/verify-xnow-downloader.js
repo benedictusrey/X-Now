@@ -1,6 +1,4 @@
-// jsdom harness for X-Now Downloader UI (frontend/downloader.html + frontend/downloader.js).
-// Verifies pending context auto-inspect, multi-item navigation, format switching,
-// theme switching, single/audio/bundle/text downloads, and keyboard shortcuts.
+// jsdom checks for the Downloader window (frontend/downloader.html + downloader.js).
 'use strict';
 
 const fs = require('fs');
@@ -17,9 +15,12 @@ function assert(cond, label) {
   if (cond) passed++;
   else { failed++; console.error(`  ✗ FAIL: ${label}`); }
 }
-const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
+const tick = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms));
 
-const SAMPLE_POST = {
+const format = (id, label, ext, width, height, approxBytes = null) => ({
+  id, label, ext, width, height, approxBytes, bandwidth: 0, videoUrl: `https://pbs.twimg.com/media/${id}`
+});
+const POST = {
   tweetId: '1899999999999999999',
   username: 'eliza_huang',
   displayName: 'Eliza Huang',
@@ -27,236 +28,235 @@ const SAMPLE_POST = {
   createdAt: '2026-11-20T10:30:00Z',
   text: 'Testing multi-media X post',
   ffmpegAvailable: true,
+  selectedItem: 0,
+  fileStem: 'eliza_huang-20261120-1899999999999999999',
+  notice: null,
   items: [
-    {
-      index: 0,
-      kind: 'video',
-      thumbnailUrl: 'https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/a.jpg',
-      formats: [
-        {
-          id: 'mp4-0',
-          label: '720p MP4 · 2176 kbps',
-          width: 1280,
-          height: 720,
-          bandwidth: 2176000,
-          ext: 'mp4',
-          requiresMux: false,
-          videoUrl: 'https://video.twimg.com/ext_tw_video/1/pu/vid/1280x720/hd.mp4',
-          audioUrl: null
-        },
-        {
-          id: 'mp4-1',
-          label: '360p MP4 · 832 kbps',
-          width: 640,
-          height: 360,
-          bandwidth: 832000,
-          ext: 'mp4',
-          requiresMux: false,
-          videoUrl: 'https://video.twimg.com/ext_tw_video/1/pu/vid/640x360/sd.mp4',
-          audioUrl: null
-        }
-      ]
-    },
-    {
-      index: 1,
-      kind: 'image',
-      thumbnailUrl: 'https://pbs.twimg.com/media/ABC?format=png&name=small',
-      formats: [
-        {
-          id: 'img-orig-0',
-          label: '1600x900 Original PNG',
-          width: 1600,
-          height: 900,
-          bandwidth: 4000000,
-          ext: 'png',
-          requiresMux: false,
-          videoUrl: 'https://pbs.twimg.com/media/ABC?format=png&name=orig',
-          audioUrl: null
-        },
-        {
-          id: 'img-jpg-0',
-          label: '1600x900 Original JPG',
-          width: 1600,
-          height: 900,
-          bandwidth: 3800000,
-          ext: 'jpg',
-          requiresMux: false,
-          videoUrl: 'https://pbs.twimg.com/media/ABC?format=jpg&name=orig',
-          audioUrl: null
-        }
-      ]
-    }
+    { index: 0, kind: 'video', thumbnailUrl: 'https://pbs.twimg.com/a.jpg', note: null,
+      formats: [format('mp4-0', '720p', 'mp4', 1280, 720, 31457280), format('mp4-1', '360p', 'mp4', 640, 360, 5242880)] },
+    { index: 1, kind: 'image', thumbnailUrl: 'https://pbs.twimg.com/b.png', note: null,
+      formats: [format('img-orig', 'Original PNG', 'png', 1600, 900), format('img-jpg-large', 'Large JPG', 'jpg', 1600, 900)] }
   ]
 };
+const GIF = { ...POST, tweetId: '222333444', items: [
+  { index: 0, kind: 'gif', thumbnailUrl: null, note: null, formats: [format('gif', 'Animated GIF', 'gif', 640, 360)] }
+] };
+const TEXT_ONLY = { ...POST, items: [], notice: 'This post has no photo, video or GIF.' };
+const BROADCAST = { ...POST, items: [{ index: 0, kind: 'video', thumbnailUrl: null, formats: [], note: 'Live video cannot be saved.' }] };
 
-async function main() {
-  const htmlOnly = HTML.replace('<script src="downloader.js"></script>', '');
-  const dom = new JSDOM(htmlOnly, {
-    runScripts: 'dangerously',
-    url: 'http://tauri.localhost/downloader.html',
-    pretendToBeVisual: true
+const link = id => `https://x.com/eliza_huang/status/${id}`;
+
+// Opens the window. `answers` replaces the native side's answer per command.
+async function open({ context = null, clipboard = '', answers = {}, query = '' } = {}) {
+  const dom = new JSDOM(HTML.replace(/<script src=.*?<\/script>/g, ''), {
+    runScripts: 'dangerously', url: `http://tauri.localhost/downloader.html${query}`, pretendToBeVisual: true
   });
   const { window } = dom;
-  const { document } = window;
-
   const calls = [];
+  const clip = { text: clipboard };
+  let progress = () => {};
+  Object.defineProperty(window.navigator, 'clipboard', { value: {
+    readText: async () => clip.text, writeText: async text => { clip.text = text; }
+  } });
   window.__TAURI__ = {
-    core: {
-      invoke: async (cmd, args) => {
-        calls.push({ cmd, args });
-        if (cmd === 'take_pending_downloader_context') {
-          return {
-            url: SAMPLE_POST.postUrl,
-            payloadJson: '{"xnowSeed":true}',
-            itemIndex: 0,
-            theme: 'dim'
-          };
-        }
-        if (cmd === 'inspect_x_post') {
-          if (String(args.url || '').includes('gif_only')) {
-            return {
-              ...SAMPLE_POST,
-              tweetId: '222333444',
-              postUrl: 'https://x.com/eliza_huang/status/222333444',
-              items: [{
-                index: 0,
-                kind: 'gif',
-                thumbnailUrl: 'https://pbs.twimg.com/tweet_video_thumb/GIF.jpg',
-                formats: [{
-                  id: 'gif-convert',
-                  label: 'Animated GIF (.gif, Authentic Quality)',
-                  width: 640,
-                  height: 360,
-                  bandwidth: 500000,
-                  ext: 'gif',
-                  requiresMux: true,
-                  videoUrl: 'https://video.twimg.com/tweet_video/GIF.mp4',
-                  audioUrl: null
-                }]
-              }]
-            };
-          }
-          return SAMPLE_POST;
-        }
-        if (cmd === 'download_post_selection') {
-          if (args.mode === 'bundle') {
-            return {
-              savedPaths: ['C:\\Downloads\\X-Now\\a\\1.mp4', 'C:\\Downloads\\X-Now\\a\\2.png'],
-              textPath: 'C:\\Downloads\\X-Now\\a\\post.txt',
-              metadataPath: 'C:\\Downloads\\X-Now\\a\\metadata.json',
-              subfolder: 'eliza_huang-20261120-1899999999999999999',
-              warning: null
-            };
-          }
-          return {
-            savedPaths: ['C:\\Downloads\\X-Now\\eliza_huang-20261120-1899999999999999999-item-1.mp4'],
-            textPath: null,
-            metadataPath: null,
-            subfolder: null,
-            warning: null
-          };
-        }
-        if (cmd === 'save_post_text') {
-          return 'C:\\Downloads\\X-Now\\eliza_huang-20261120-1899999999999999999.txt';
-        }
-        if (cmd === 'open_downloads_folder') return undefined;
-        throw new Error(`Unexpected command: ${cmd}`);
-      }
-    },
-    event: { listen: async () => () => {} }
+    core: { invoke: async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (answers[cmd]) return answers[cmd](args);
+      return {
+        take_pending_downloader_context: () => context,
+        inspect_x_post: () => POST,
+        download_post_selection: () => args.mode === 'bundle'
+          ? { savedPaths: ['1.mp4', '2.png'], textPath: 'post.txt', subfolder: POST.fileStem, warning: null }
+          : { savedPaths: ['C:\\Downloads\\X-Now\\one.mp4'], textPath: null, subfolder: null, warning: null },
+        save_post_text: () => 'C:\\Downloads\\X-Now\\post.txt',
+        open_downloads_folder: () => undefined
+      }[cmd]();
+    } },
+    event: { listen: async (_name, handler) => { progress = payload => handler({ payload }); return () => {}; } }
   };
-
+  const atFirstPaint = () => window.document.documentElement.dataset.theme;
   window.eval(JS);
-  await tick(60);
-
-  assert(document.documentElement.dataset.theme === 'dim', 'pending theme applied on open');
-  assert(calls.some(c => c.cmd === 'inspect_x_post'), 'pending context auto-inspects');
-  assert(document.getElementById('url-input').value === SAMPLE_POST.postUrl, 'URL input populated');
-  assert(document.getElementById('caption-input').value === 'Testing multi-media X post', 'post text populated');
-  assert(document.getElementById('engine-badge').textContent.includes('FFmpeg'), 'FFmpeg badge updated');
-  assert(document.getElementById('slide-strip').hidden === false, 'multi-item thumbnail strip shown');
-  assert(document.getElementById('download-selected-label').textContent === 'Download Item 1 (.mp4)',
-    'primary download label matches video item 1');
-  assert(document.getElementById('download-audio-btn').disabled === false, 'audio button enabled for video');
-
-  // Switch to item 2 (image .png)
-  document.getElementById('next-slide-btn').click();
+  const firstTheme = atFirstPaint();
   await tick(20);
-  assert(document.getElementById('slide-select').value === '1', 'next-slide-btn selects item 2');
-  assert(document.getElementById('download-selected-label').textContent === 'Download Item 2 (.png)',
-    'primary download label updates to .png for image item 2');
-  assert(document.getElementById('download-audio-btn').disabled === true, 'audio button disabled on image item');
-  assert(document.getElementById('output-name-preview').textContent.endsWith('-item-2.png'),
-    'output stem reflects item 2 extension');
+  const $ = id => window.document.getElementById(id);
+  return {
+    window, $, calls, clip, firstTheme,
+    progress: payload => progress(payload),
+    last: cmd => calls.filter(call => call.cmd === cmd).at(-1),
+    state: () => $('workbench').dataset.state,
+    status: () => $('status-box').textContent,
+    formats: () => Array.from($('format-list').querySelectorAll('[role=radio]')),
+    thumbs: () => Array.from($('slide-strip').children),
+    key: (target, key, extra = {}) => target.dispatchEvent(
+      new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra })),
+    async go(url) { $('url-input').value = url; $('inspect-btn').click(); await tick(20); }
+  };
+}
 
-  // Preview zoom slider & keyboard shortcuts for images
-  const zoomBar = document.getElementById('preview-zoom-bar');
-  const zoomSlider = document.getElementById('preview-zoom-slider');
-  const zoomLabel = document.getElementById('preview-zoom-label');
-  assert(zoomBar.hidden === false, 'preview zoom bar shown on image item');
-  zoomSlider.value = '200';
-  zoomSlider.dispatchEvent(new window.Event('input', { bubbles: true }));
-  assert(zoomLabel.textContent === '200%', 'preview zoom slider updates percentage label');
-  assert(document.getElementById('preview-thumb').style.transform.includes('scale(2)'),
-    'preview zoom applies CSS scale transform');
-  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: '+', bubbles: true, cancelable: true }));
-  assert(zoomLabel.textContent === '215%', '+ key zooms downloader image preview in');
-  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: '0', bubbles: true, cancelable: true }));
-  assert(zoomLabel.textContent === '100%', '0 key resets downloader image zoom to Fit');
+// A promise that is settled by hand.
+function deferred() {
+  const handle = {};
+  handle.promise = new Promise((resolve, reject) => Object.assign(handle, { resolve, reject }));
+  return handle;
+}
 
-  // Changing image format updates preview badge
-  const fmtSelect = document.getElementById('format-select');
-  fmtSelect.value = 'img-jpg-0';
-  fmtSelect.dispatchEvent(new window.Event('change', { bubbles: true }));
-  assert(document.getElementById('preview-tag').textContent === '2 / 2 JPG',
-    'changing image format updates preview badge to JPG');
+async function main() {
+  // Opened from a post on X.
+  let app = await open({
+    query: '?theme=dim',
+    context: { url: POST.postUrl, payloadJson: '{"seed":true}', itemHint: 'https://pbs.twimg.com/b.png', theme: 'dim' }
+  });
+  const { $ } = app;
+  assert(app.firstTheme === 'dim', 'the theme is right before the first paint');
+  const asked = app.last('inspect_x_post')?.args;
+  assert(asked?.seedPayloadJson === '{"seed":true}' && asked?.itemHint === 'https://pbs.twimg.com/b.png',
+    'an opened post is read by itself, with the seed and the clicked item');
+  assert($('url-input').value === POST.postUrl && $('caption-input').value === POST.text, 'link and text are shown');
+  assert(app.state() === 'ready' && app.status() === 'Found 2 items.', 'the ready state says what was found');
+  assert($('post-name').textContent === 'Eliza Huang' && $('post-meta').textContent.startsWith('@eliza_huang, '),
+    'the author and date are shown');
+  assert($('engine-badge').textContent.includes('FFmpeg found'), 'FFmpeg state is shown');
+  assert(app.thumbs().length === 2 && !$('film').hidden, 'every item has a thumbnail');
+  assert(app.formats().map(button => button.textContent).join('|') === '720p1280 x 720about 30 MB|360p640 x 360about 5 MB',
+    'each quality shows its size');
+  assert($('download-selected-label').textContent === 'Download video, 720p', 'the best quality is chosen');
+  assert($('output-name-preview').textContent === `${POST.fileStem}-item-1.mp4`, 'the file name is the native one');
+  assert(!$('download-audio-btn').disabled, 'sound only works for a video');
 
-  // ArrowRight inside focused range slider must not step away from slide 2
-  zoomSlider.focus();
-  zoomSlider.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
-  assert(document.getElementById('slide-select').value === '1',
-    'ArrowRight on focused zoom slider keeps current slide');
+  // Quality by keyboard, then the photo.
+  app.formats()[0].focus();
+  app.key(app.formats()[0], 'ArrowDown');
+  assert(app.formats()[1].getAttribute('aria-checked') === 'true' && $('download-selected-label').textContent.endsWith('360p'),
+    'arrow keys change the quality');
+  assert(app.thumbs()[0].getAttribute('aria-pressed') === 'true', 'and do not change the item');
+  app.window.document.activeElement.blur();
+  app.key(app.window.document.body, 'ArrowRight');
+  assert(app.thumbs()[1].getAttribute('aria-pressed') === 'true', 'the right arrow key shows the next item');
+  assert($('output-name-preview').textContent.endsWith('-item-2.png'), 'the file name follows the item');
+  assert($('download-audio-btn').disabled && !$('download-audio-btn').hidden, 'sound only is off for a photo');
+  assert($('next-slide-btn').disabled && !$('prev-slide-btn').disabled, 'the last item has no next one');
 
-  // Switching back to video item hides zoom bar
-  document.getElementById('prev-slide-btn').click();
+  // Zoom.
+  assert(!$('preview-zoom-bar').hidden, 'a photo can be zoomed');
+  $('preview-zoom-slider').value = '200';
+  $('preview-zoom-slider').dispatchEvent(new app.window.Event('input', { bubbles: true }));
+  assert($('preview-zoom-label').textContent === '200%' && $('preview-thumb').style.transform.includes('scale(2)'),
+    'the slider zooms the photo');
+  app.key(app.window.document.body, '+');
+  assert($('preview-zoom-label').textContent === '215%', 'plus zooms in');
+  app.key(app.window.document.body, 'ArrowLeft');
+  assert($('preview-thumb').style.transform.includes('translate(32px, 0px)')
+    && app.thumbs()[1].getAttribute('aria-pressed') === 'true', 'arrows move a zoomed photo, not the item');
+  app.key(app.window.document.body, '0');
+  assert($('preview-zoom-label').textContent === '100%', 'zero fits the photo');
+  $('preview-zoom-slider').focus();
+  app.key($('preview-zoom-slider'), 'ArrowLeft');
+  assert(app.thumbs()[1].getAttribute('aria-pressed') === 'true', 'arrows on the slider keep the item');
+  app.thumbs()[0].click();
+  assert($('preview-zoom-bar').hidden, 'a video has no zoom');
+
+  // Theme.
+  const light = app.window.document.querySelector('[data-theme-pick="light"]');
+  light.click();
+  assert(app.window.document.documentElement.dataset.theme === 'light' && light.getAttribute('aria-checked') === 'true',
+    'the theme can be changed');
+  light.focus();
+  app.key(light, 'ArrowRight');
+  assert(app.window.document.documentElement.dataset.theme === 'black', 'theme keys wrap around');
+
+  // Saving.
+  $('caption-input').value = 'Edited';
+  $('download-selected-btn').click();
+  await tick();
+  const single = app.last('download_post_selection').args;
+  assert(single.mode === 'single' && single.itemIndex === 0 && single.formatId === 'mp4-0' && single.customText === 'Edited',
+    'Download saves the chosen file');
+  assert(app.status().endsWith('one.mp4') && $('progress').hidden, 'and says where it is');
+  $('download-audio-btn').click();
+  await tick();
+  assert(app.last('download_post_selection').args.mode === 'audio', 'Sound only saves the sound');
+  $('download-bundle-btn').click();
+  await tick();
+  assert(app.last('download_post_selection').args.mode === 'bundle' && app.status().includes('2 files and post.txt'),
+    'Save all saves the items and the text');
+  $('save-caption-btn').click();
+  await tick();
+  assert(app.last('save_post_text').args.customText === 'Edited' && app.status().endsWith('post.txt'),
+    'Save text saves the edited text');
+  $('open-folder-btn').click();
+  assert(app.last('open_downloads_folder'), 'Open folder opens the folder');
+  $('copy-stem-btn').click();
+  await tick();
+  assert(app.clip.text.endsWith('-item-1.mp4') && $('copy-stem-btn').textContent === 'Copied', 'the file name can be copied');
+  $('copy-caption-btn').click();
+  await tick();
+  assert(app.clip.text === 'Edited', 'the text can be copied');
+  app.key(app.window.document.body, 'l', { ctrlKey: true });
+  assert(app.window.document.activeElement === $('url-input'), 'Ctrl+L goes to the link');
+
+  // Clear forgets the old post, so it cannot be saved by mistake.
+  $('clear-url-btn').click();
+  assert(app.state() === 'empty' && $('download-selected-btn').disabled && !$('preview-thumb') && $('film').hidden, 'Clear empties the window');
+
+  // Other kinds of post.
+  app = await open({ answers: { inspect_x_post: ({ url }) => url.includes('/1') ? GIF : url.includes('/2') ? TEXT_ONLY : BROADCAST } });
+  assert(app.state() === 'empty', 'without a link the window waits');
+  await app.go(link('1'));
+  assert(app.$('download-audio-btn').hidden && app.$('film').hidden, 'a GIF has no sound and one item needs no strip');
+  assert(app.$('download-selected-label').textContent === 'Download GIF, Animated GIF', 'a GIF is named as one');
+  await app.go(link('2'));
+  assert(app.state() === 'nomedia' && app.status() === 'Found the text of this post.' && app.$('download-selected-btn').hidden
+    && !app.$('save-caption-btn').disabled, 'a post without media still offers its text');
+  await app.go(link('3'));
+  assert(app.$('format-list').textContent === 'Live video cannot be saved.' && app.$('download-selected-btn').disabled,
+    'an item without a file says why');
+
+  // Errors, and trying again.
+  let fail = true;
+  app = await open({ answers: { inspect_x_post: () => { if (fail) throw 'X does not show this post.'; return POST; } } });
+  await app.go(link('4'));
+  assert(app.state() === 'failed' && app.$('preview-empty-text').textContent === 'X does not show this post.'
+    && !app.$('retry-btn').hidden && app.$('progress').hidden, 'a failure shows its reason');
+  fail = false;
+  app.$('retry-btn').click();
+  await tick();
+  assert(app.state() === 'ready' && app.$('retry-btn').hidden, 'Try again reads the post again');
+
+  // A second link while the first is still being read: the newest wins.
+  const slow = deferred();
+  app = await open({ answers: { inspect_x_post: ({ url }) => url.includes('/5') ? slow.promise : GIF } });
+  await app.go(link('5'));
+  assert(app.state() === 'reading' && !app.$('progress').hidden, 'reading is shown');
+  await app.go(link('6'));
+  slow.resolve(POST);
+  await tick();
+  assert(app.$('download-selected-label').textContent.includes('GIF'), 'a late answer does not replace a newer post');
+
+  // Progress, and a link that arrives during a download.
+  const saving = deferred();
+  app = await open({ context: { url: POST.postUrl }, answers: { download_post_selection: () => saving.promise } });
+  app.$('download-selected-btn').click();
+  app.progress({ received: 15728640, size: 31457280 });
+  assert(app.status() === 'Downloading, 15 MB of 30 MB.' && app.$('progress').style.getPropertyValue('--done') === '0.5',
+    'a download shows how far it is');
+  app.progress({ completed: 1, total: 2 });
+  assert(app.status() === 'Saved 1 of 2 items.', 'saving a whole post counts its items');
+  const before = app.calls.filter(call => call.cmd === 'inspect_x_post').length;
+  await app.go(link('7'));
+  assert(app.calls.filter(call => call.cmd === 'inspect_x_post').length === before, 'a link waits for the download');
+  saving.resolve({ savedPaths: ['one.mp4'], textPath: null, subfolder: null, warning: 'Saved 360p instead.' });
   await tick(20);
-  assert(zoomBar.hidden === true, 'preview zoom bar hidden on video item');
+  assert(app.last('inspect_x_post').args.url === link('7'), 'and is read after it');
 
-  // Switch theme to Light, then test keyboard ArrowRight wrapping back to Black
-  const lightThemeBtn = document.querySelector('[data-theme-pick="light"]');
-  lightThemeBtn.click();
-  assert(document.documentElement.dataset.theme === 'light', 'theme switch updates data-theme');
-  assert(lightThemeBtn.getAttribute('aria-checked') === 'true',
-    'theme radio aria-checked updated');
-  lightThemeBtn.focus();
-  lightThemeBtn.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
-  assert(document.documentElement.dataset.theme === 'black', 'theme radiogroup ArrowRight wraps to Black');
-
-  // Trigger single, bundle, and text save
-  document.getElementById('prev-slide-btn').click();
-  document.getElementById('download-selected-btn').click();
-  await tick(30);
-  assert(calls.some(c => c.cmd === 'download_post_selection' && c.args.mode === 'single'),
-    'single download invokes download_post_selection');
-
-  document.getElementById('download-bundle-btn').click();
-  await tick(30);
-  assert(calls.some(c => c.cmd === 'download_post_selection' && c.args.mode === 'bundle'),
-    'bundle download invokes download_post_selection');
-  assert(document.getElementById('status-box').textContent.includes('post.txt'),
-    'bundle status mentions post.txt');
-  assert(document.getElementById('status-open-btn').hidden === false, 'Open Folder button shown after save');
-
-  document.getElementById('save-caption-btn').click();
-  await tick(30);
-  assert(calls.some(c => c.cmd === 'save_post_text'), 'Save (.txt) invokes save_post_text');
-
-  // GIF-only post hides and disables Audio Only (.m4a)
-  document.getElementById('url-input').value = 'https://x.com/eliza_huang/status/222333444?gif_only=1';
-  document.getElementById('inspect-btn').click();
-  await tick(40);
-  assert(document.getElementById('download-audio-btn').hidden === true, 'audio button hidden on GIF-only post');
-  assert(document.getElementById('download-audio-btn').disabled === true, 'audio button disabled on GIF-only post');
+  // The clipboard.
+  app = await open({ clipboard: `look: ${link('8')}?s=20` });
+  assert(app.last('inspect_x_post')?.args.url.includes(link('8')), 'a copied link is read when the window opens');
+  app = await open({ clipboard: 'some private text' });
+  assert(!app.last('inspect_x_post') && app.$('url-input').value === '', 'other copied text is left alone');
+  app.clip.text = link('9');
+  app.window.dispatchEvent(new app.window.Event('focus'));
+  await tick();
+  assert(app.last('inspect_x_post')?.args.url === link('9'), 'a link copied later is read when the window gets the focus');
 
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);

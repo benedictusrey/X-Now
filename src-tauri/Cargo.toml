@@ -1,6 +1,6 @@
 [package]
 name = "x-now"
-version = "2.6.0"
+version = "2.7.0"
 description = "X-Now Desktop Client"
 authors = ["Benedictus Reynaldo Hartanto (@benedictusrey) <https://github.com/benedictusrey>"]
 edition = "2021"

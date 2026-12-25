@@ -7,7 +7,7 @@
   ],
   "local": true,
   "permissions": [
-    "core:default",
+    "core:event:default",
     "allow-open-downloader-window",
     "allow-take-pending-downloader-context",
     "allow-inspect-x-post",
@@ -16,6 +16,7 @@
     "allow-open-downloads-folder",
     "allow-open-external-url",
     "allow-prepare-download-folder",
-    "allow-get-settings"
+    "allow-get-settings",
+    "allow-window-control"
   ]
 }

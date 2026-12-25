@@ -15,17 +15,20 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use tauri::{
-    webview::NewWindowResponse, window::Color, AppHandle, Emitter, Manager, Url, WebviewUrl,
-    WebviewWindowBuilder,
+    webview::{NewWindowResponse, PageLoadEvent},
+    window::Color,
+    AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder,
 };
 use tauri_plugin_shell::ShellExt;
+
+use downloader::{is_safe_http_url, is_x_media_url};
 
 const X_WINDOW_LABEL: &str = "x";
 const DOWNLOADER_WINDOW_LABEL: &str = "downloader";
@@ -33,10 +36,15 @@ const DEFAULT_WINDOW_WIDTH: f64 = 1300.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 850.0;
 const MIN_WINDOW_WIDTH: f64 = 900.0;
 const MIN_WINDOW_HEIGHT: f64 = 600.0;
-const DOWNLOADER_WINDOW_WIDTH: f64 = 780.0;
-const DOWNLOADER_WINDOW_HEIGHT: f64 = 840.0;
-const DOWNLOADER_MIN_WIDTH: f64 = 580.0;
-const DOWNLOADER_MIN_HEIGHT: f64 = 600.0;
+const DOWNLOADER_WINDOW_WIDTH: f64 = 1040.0;
+const DOWNLOADER_WINDOW_HEIGHT: f64 = 760.0;
+const DOWNLOADER_MIN_WIDTH: f64 = 680.0;
+const DOWNLOADER_MIN_HEIGHT: f64 = 560.0;
+/// Show the window by now even if X has not answered (slow or no network).
+const REVEAL_FALLBACK: std::time::Duration = std::time::Duration::from_secs(3);
+/// A page that has not drawn X-Now's window buttons by now gets the system frame.
+const FRAME_FALLBACK: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// Page scripts, injected in this order: media tools and overlays first, then
 /// the rail controls and the Settings panel that build on them. The brand icon
 /// placeholder becomes a data URI, so the page needs no asset protocol.
@@ -46,6 +54,7 @@ fn helper_script() -> String {
         include_bytes!("../../icons/128x128.png"),
     );
     concat!(
+        include_str!("../../frontend/x-frame.js"),
         include_str!("../../frontend/x-tools.js"),
         include_str!("../../frontend/x-rail.js"),
         include_str!("../../frontend/x-settings.js"),
@@ -54,6 +63,7 @@ fn helper_script() -> String {
         "__XNOW_BRAND_ICON__",
         &format!("data:image/png;base64,{brand}"),
     )
+    .replace("__XNOW_VERSION__", env!("CARGO_PKG_VERSION"))
 }
 
 /// WebView2 browser arguments for the X window. The wry defaults
@@ -86,6 +96,13 @@ const DEFAULT_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOO
 static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 static PAUSE_RECHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// The main window has finished loading a page at least once.
+static PAGE_LOADED: AtomicBool = AtomicBool::new(false);
+/// The current page has drawn X-Now's window buttons (its first `window_control` call).
+static FRAME_READY: AtomicBool = AtomicBool::new(false);
+/// Counts page loads, so an older load's fallback timer does nothing.
+static PAGE_LOADS: AtomicU32 = AtomicU32::new(0);
+
 struct WatchdogGuard;
 impl Drop for WatchdogGuard {
     fn drop(&mut self) {
@@ -93,43 +110,37 @@ impl Drop for WatchdogGuard {
     }
 }
 
+/// Inner size in logical pixels, outer position in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct WorkAreaFrame {
-    target_width: f64,
-    target_height: f64,
-    outer_x: i32,
-    outer_y: i32,
+    width: f64,
+    height: f64,
+    x: i32,
+    y: i32,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The preferred size, shrunk to what the work area can hold, centred in it.
+/// `overhead` is the system frame around the content, in physical pixels.
 fn compute_centered_work_area_frame(
-    work_x: i32,
-    work_y: i32,
-    work_width: u32,
-    work_height: u32,
-    overhead_width: u32,
-    overhead_height: u32,
+    (work_x, work_y): (i32, i32),
+    (work_width, work_height): (u32, u32),
+    overhead: (u32, u32),
     scale: f64,
-    default_width: f64,
-    default_height: f64,
-    min_width: f64,
-    min_height: f64,
+    preferred: (f64, f64),
 ) -> WorkAreaFrame {
-    let safe_scale = if scale > 0.0 { scale } else { 1.0 };
-    let max_inner_width = ((work_width as f64 - overhead_width as f64) / safe_scale).max(0.0);
-    let max_inner_height = ((work_height as f64 - overhead_height as f64) / safe_scale).max(0.0);
-    let target_width = default_width.min(max_inner_width).max(min_width);
-    let target_height = default_height.min(max_inner_height).max(min_height);
-    let expected_outer_w = (target_width * safe_scale).round() + overhead_width as f64;
-    let expected_outer_h = (target_height * safe_scale).round() + overhead_height as f64;
-    let outer_x = work_x + (((work_width as f64 - expected_outer_w).max(0.0)) / 2.0).floor() as i32;
-    let outer_y =
-        work_y + (((work_height as f64 - expected_outer_h).max(0.0)) / 2.0).floor() as i32;
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let fit = |work: u32, overhead: u32, wanted: f64| {
+        let room = (work as f64 - overhead as f64).max(0.0);
+        let inner = (wanted * scale).min(room);
+        (inner / scale, ((room - inner) / 2.0).floor() as i32)
+    };
+    let (width, dx) = fit(work_width, overhead.0, preferred.0);
+    let (height, dy) = fit(work_height, overhead.1, preferred.1);
     WorkAreaFrame {
-        target_width,
-        target_height,
-        outer_x,
-        outer_y,
+        width,
+        height,
+        x: work_x + dx,
+        y: work_y + dy,
     }
 }
 
@@ -143,13 +154,13 @@ fn is_wayland_session() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+/// Sizes and centres a new window on `anchor_monitor`. The minimum size is
+/// lowered on small or highly scaled screens, so the window always fits.
 fn fit_window_to_work_area_on_monitor(
     window: &tauri::WebviewWindow,
     anchor_monitor: Option<tauri::Monitor>,
-    default_width: f64,
-    default_height: f64,
-    min_width: f64,
-    min_height: f64,
+    preferred: (f64, f64),
+    minimum: (f64, f64),
 ) {
     let Ok(inner) = window.inner_size() else {
         return;
@@ -165,47 +176,25 @@ fn fit_window_to_work_area_on_monitor(
     };
     let scale = monitor.scale_factor();
     let work = monitor.work_area();
-    let overhead_width = outer.width.saturating_sub(inner.width);
-    let overhead_height = outer.height.saturating_sub(inner.height);
     let frame = compute_centered_work_area_frame(
-        work.position.x,
-        work.position.y,
-        work.size.width,
-        work.size.height,
-        overhead_width,
-        overhead_height,
+        (work.position.x, work.position.y),
+        (work.size.width, work.size.height),
+        (
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        ),
         scale,
-        default_width,
-        default_height,
-        min_width,
-        min_height,
+        preferred,
     );
-    let current_width = inner.width as f64 / scale;
-    let current_height = inner.height as f64 / scale;
-    let needs_resize = (current_width - frame.target_width).abs() > 0.5
-        || (current_height - frame.target_height).abs() > 0.5;
-    if needs_resize {
-        let _ = window.set_size(tauri::LogicalSize::new(
-            frame.target_width,
-            frame.target_height,
-        ));
+    let _ = window.set_min_size(Some(tauri::LogicalSize::new(
+        minimum.0.min(frame.width),
+        minimum.1.min(frame.height),
+    )));
+    // Move first: a monitor with another scale rescales the window on arrival.
+    if !is_wayland_session() {
+        let _ = window.set_position(tauri::PhysicalPosition::new(frame.x, frame.y));
     }
-    if is_wayland_session() {
-        return;
-    }
-    if !needs_resize {
-        if let Ok(final_outer) = window.outer_size() {
-            let x = work.position.x
-                + (((work.size.width as f64 - final_outer.width as f64).max(0.0)) / 2.0).floor()
-                    as i32;
-            let y = work.position.y
-                + (((work.size.height as f64 - final_outer.height as f64).max(0.0)) / 2.0).floor()
-                    as i32;
-            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
-            return;
-        }
-    }
-    let _ = window.set_position(tauri::PhysicalPosition::new(frame.outer_x, frame.outer_y));
+    let _ = window.set_size(tauri::LogicalSize::new(frame.width, frame.height));
 }
 
 /// Webview diagnostics mode (`--webview-diagnostics`): set once at launch,
@@ -473,22 +462,42 @@ fn parse_css_color_to_native(value: &str) -> Option<Color> {
 /// unpainted-surface color matches the rendered theme exactly (a compositor
 /// raster gap while scrolling then fills with the SAME color as the content
 /// around it — invisible — instead of flashing dark-on-light or vice versa).
+/// The colour is saved too, so the next launch starts on it.
 fn apply_page_theme_background(window: &tauri::WebviewWindow, css_rgb: &str) {
     if let Some(color) = parse_css_color_to_native(css_rgb) {
-        if window.set_background_color(Some(color)).is_ok() {
-            eprintln!(
-                "[X-Now] Native background synced to page theme: #{:02x}{:02x}{:02x}",
-                color.0, color.1, color.2
-            );
+        let _ = window.set_background_color(Some(color));
+        let rgb = Some([color.0, color.1, color.2]);
+        if settings::read(|s| s.page_background) != rgb {
+            settings::mutate(|s| s.page_background = rgb);
         }
     }
+}
+
+/// The window colour before X has painted anything: X's colour from the last
+/// run, or the system's light or dark on the very first launch.
+fn launch_background(saved: Option<[u8; 3]>, os_dark: bool) -> Color {
+    let [r, g, b] = saved.unwrap_or(if os_dark { [0; 3] } else { [255; 3] });
+    Color(r, g, b, 255)
+}
+
+/// X's three palettes, told apart by their page colour.
+fn theme_name([r, g, b]: [u8; 3]) -> &'static str {
+    match u32::from(r) + u32::from(g) + u32::from(b) {
+        0..=40 => "black",
+        41..=380 => "dim",
+        _ => "light",
+    }
+}
+
+fn os_is_dark(window: &tauri::WebviewWindow) -> bool {
+    matches!(window.theme(), Ok(tauri::Theme::Dark))
 }
 
 /// Labels for OAuth popup windows created by the login flow (X's Google/Apple
 /// sign-in opens `target=_blank` popups that relay the token back via
 /// `postMessage` — they must open INSIDE the app, not in an external browser).
 #[cfg(windows)]
-static POPUP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static POPUP_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// What X-Now does when a page asks to open a new window.
 #[derive(Debug, PartialEq, Eq)]
@@ -545,6 +554,51 @@ fn is_allowed_in_page_navigation(url: &Url) -> bool {
     ) || host.ends_with(".recaptcha.net")
         || host.ends_with(".arkoselabs.com")
         || host.ends_with(".funcaptcha.com")
+}
+
+/// Pages where the user signs in, signs up or adds an account.
+fn is_auth_page(url: &Url) -> bool {
+    is_x_host(url.host_str().unwrap_or(""))
+        && (matches!(url.path(), "/" | "/login" | "/logout" | "/signup")
+            || ["/login/", "/i/flow/", "/i/jf/", "/i/oauth", "/account/"]
+                .iter()
+                .any(|start| url.path().starts_with(start)))
+}
+
+fn on_auth_page(app: &AppHandle) -> bool {
+    app.get_webview_window(X_WINDOW_LABEL)
+        .and_then(|window| window.url().ok())
+        .is_some_and(|url| is_auth_page(&url))
+}
+
+/// X's session cookie. Reads through the webview, so never call it on the UI thread.
+#[cfg(windows)]
+fn has_session_cookie(window: &tauri::WebviewWindow) -> bool {
+    window
+        .cookies_for_url("https://x.com/".parse().unwrap())
+        .is_ok_and(|cookies| cookies.iter().any(|cookie| cookie.name() == "auth_token"))
+}
+
+/// A sign-in popup has reached X, so its job is done: close it and bring the
+/// main window forward. The main window reloads only when the popup signed the
+/// user in and the page did not notice; a sign-in still in progress there (a
+/// code to type, for example) is left alone.
+#[cfg(windows)]
+fn finish_sign_in_popup(popup: tauri::WebviewWindow) {
+    std::thread::spawn(move || {
+        // Time for the popup's own script to hand the result to X.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let app = popup.app_handle().clone();
+        let _ = popup.close();
+        let Some(main) = app.get_webview_window(X_WINDOW_LABEL) else {
+            return;
+        };
+        let _ = main.set_focus();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if on_auth_page(&app) && has_session_cookie(&main) {
+            let _ = main.eval("window.location.replace('https://x.com/home');");
+        }
+    });
 }
 
 fn classify_new_window(url: &Url) -> NewWindow {
@@ -614,32 +668,6 @@ pub(crate) fn x_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
         .app_data_dir()
         .map(|path| path.join("profiles").join("profile-personal"))
         .map_err(|error| error.to_string())
-}
-
-fn is_safe_http_url(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(['\r', '\n'])
-}
-
-/// Media is fetched only from X's own hosts, so the page cannot make the app
-/// fetch arbitrary addresses (including local network ones).
-fn is_x_media_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return false;
-    }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    host == "x.com"
-        || host == "twitter.com"
-        || host.ends_with(".twimg.com")
-        || host.ends_with(".x.com")
-        || host.ends_with(".twitter.com")
 }
 
 /// JS that pauses everything via the page helpers and returns a diagnostics report.
@@ -745,7 +773,15 @@ fn pause_media_for_hidden(w: &tauri::WebviewWindow) {
 /// UI thread that owns the WebView2 controller.
 #[cfg(windows)]
 fn set_page_sleep(w: &tauri::WebviewWindow, sleeping: bool) {
-    let _ = w.with_webview(move |webview| webview_sleep::set_sleeping(&webview, sleeping));
+    let window = w.clone();
+    let _ = w.with_webview(move |webview| {
+        // The window may have come back while this was queued; a sleeping page
+        // in a visible window would look frozen.
+        let hidden = is_window_hidden_state(window.is_minimized().ok(), window.is_visible().ok());
+        if hidden || !sleeping {
+            webview_sleep::set_sleeping(&webview, sleeping);
+        }
+    });
 }
 
 /// Sets the large window icon. `.icon(...)` sets only the small one, so Task Manager
@@ -782,9 +818,11 @@ fn resume_media_for_visible(w: &tauri::WebviewWindow) {
     #[cfg(windows)]
     set_page_sleep(w, false);
     let _ = w.eval("if (window.__resumeIfNeeded) window.__resumeIfNeeded();");
-    let _ = w.eval_with_callback(REPORT_JS, |report| {
-        eprintln!("[X-Now] Watchdog visible report: {}", report);
-    });
+    if WEBVIEW_DIAGNOSTICS.load(Ordering::Relaxed) {
+        let _ = w.eval_with_callback(REPORT_JS, |report| {
+            eprintln!("[X-Now] Watchdog visible report: {}", report);
+        });
+    }
 }
 
 /// Playback watchdog for the X window.
@@ -801,7 +839,9 @@ fn resume_media_for_visible(w: &tauri::WebviewWindow) {
 fn watch_x_window(w: tauri::WebviewWindow) {
     let _guard = WatchdogGuard;
     let state_hidden = || is_window_hidden_state(w.is_minimized().ok(), w.is_visible().ok());
-    let mut last_hidden = state_hidden();
+    // A new page is awake, so a window that starts hidden still gets its pause
+    // and sleep, once the first page has loaded.
+    let mut last_hidden = false;
     // Last audio reconcile: (hidden state, when). Re-run on every hidden change
     // and periodically (5s while hidden, 15s while visible) so new sessions are caught
     // without taking an OS process snapshot every 5s while idle.
@@ -850,6 +890,9 @@ fn watch_x_window(w: tauri::WebviewWindow) {
                 audio_synced = Some((hidden, std::time::Instant::now()));
             }
         }
+        if hidden && !last_hidden && !PAGE_LOADED.load(Ordering::Relaxed) {
+            continue;
+        }
         if hidden && !last_hidden {
             eprintln!("[X-Now] Watchdog: window hidden -> pausing media");
             if WEBVIEW_DIAGNOSTICS.load(Ordering::Relaxed) {
@@ -891,6 +934,74 @@ fn watch_x_window(w: tauri::WebviewWindow) {
     }
 }
 
+/// Brings a window back from the tray, the taskbar or behind other windows.
+pub(crate) fn bring_to_front(window: &tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    wake_watchdog();
+}
+
+/// A new page starts without X-Now's window buttons. If it never draws them (an
+/// error page, no network), the system frame comes back so the window can still
+/// be moved and closed. `window_control` removes it again.
+fn guard_window_frame(window: &tauri::WebviewWindow) {
+    FRAME_READY.store(false, Ordering::Relaxed);
+    let load = PAGE_LOADS.fetch_add(1, Ordering::Relaxed) + 1;
+    let window = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(FRAME_FALLBACK);
+        if PAGE_LOADS.load(Ordering::Relaxed) == load && !FRAME_READY.load(Ordering::Relaxed) {
+            let _ = window.set_decorations(true);
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowAction {
+    Minimize,
+    ToggleMaximize,
+    IsMaximized,
+    Close,
+    Drag,
+}
+
+impl WindowAction {
+    fn parse(action: &str) -> Option<Self> {
+        Some(match action {
+            "minimize" => Self::Minimize,
+            "toggle_maximize" => Self::ToggleMaximize,
+            "is_maximized" => Self::IsMaximized,
+            "close" => Self::Close,
+            "drag" => Self::Drag,
+            _ => return None,
+        })
+    }
+}
+
+/// The title bar buttons drawn by `x-frame.js`. Acts on the calling window only
+/// and returns whether it is maximized.
+#[tauri::command]
+fn window_control(window: tauri::WebviewWindow, action: String) -> Result<bool, String> {
+    let action =
+        WindowAction::parse(&action).ok_or_else(|| format!("unknown window action: {action}"))?;
+    if window.label() == X_WINDOW_LABEL && !FRAME_READY.swap(true, Ordering::Relaxed) {
+        let _ = window.set_decorations(!settings::read(|s| s.borderless));
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    match action {
+        WindowAction::Minimize => window.minimize(),
+        WindowAction::ToggleMaximize if maximized => window.unmaximize(),
+        WindowAction::ToggleMaximize => window.maximize(),
+        WindowAction::IsMaximized => Ok(()),
+        // Goes through CloseRequested, which applies "Hide to tray on close".
+        WindowAction::Close => window.close(),
+        WindowAction::Drag => window.start_dragging(),
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(maximized != (action == WindowAction::ToggleMaximize))
+}
+
 pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), String> {
     let profile_data_dir = x_data_directory(app)?;
     fs::create_dir_all(&profile_data_dir).map_err(|error| error.to_string())?;
@@ -898,9 +1009,7 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
     if let Some(window) = app.get_webview_window(X_WINDOW_LABEL) {
         // Autostart (`--minimized`) never pops a window over the user's work.
         if !start_minimized {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
+            bring_to_front(&window);
         }
         return Ok(());
     }
@@ -937,6 +1046,19 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
     let last_applied_title: Arc<Mutex<String>> = Arc::new(Mutex::new(String::from("X-Now")));
     let title_guard = last_applied_title.clone();
     let start_visible_now = !start_minimized && cfg!(target_os = "linux");
+    let initial = settings::get();
+    // Shows the window once, as soon as X's own colour is known, the page has
+    // loaded, or REVEAL_FALLBACK has passed.
+    let shown = Arc::new(AtomicBool::new(start_minimized || start_visible_now));
+    let reveal = move |window: &tauri::WebviewWindow| {
+        if !shown.swap(true, Ordering::Relaxed) {
+            let _ = window.show();
+            let _ = window.set_focus();
+            wake_watchdog();
+        }
+    };
+    let reveal_on_colour = reveal.clone();
+    let reveal_on_load = reveal.clone();
     let window = WebviewWindowBuilder::new(
         app,
         X_WINDOW_LABEL,
@@ -947,23 +1069,20 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
     .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
     .resizable(true)
     .center()
-    // Built hidden on Windows/macOS and shown once below; on Linux/Wayland,
+    // Built hidden on Windows/macOS and shown by `reveal`; on Linux/Wayland,
     // creating a hidden GTK window and calling show() later can freeze input.
     .visible(start_visible_now)
-    // X's dark surface color: with a white default background, every frame
-    // not yet painted by the webview (launch, occlusion-throttled
-    // compositing, heavy video churn) blanches the whole window. wry maps
-    // this straight to WebView2's opaque SetDefaultBackgroundColor, so
-    // the unpainted surface is X-dark instead of white — this kills the
-    // white launch flash too. The page tools then report the ACTUAL theme
-    // background (XNOWBG:r,g,b) and the app re-syncs at runtime, so the
-    // fill color always matches the rendered theme — no dark-flash-on-light
-    // while scrolling. --webview-default restores the stock white start.
-    .background_color(if launch_config.dark_background {
-        Color(15, 20, 25, 255)
-    } else {
-        Color(255, 255, 255, 255)
-    })
+    .decorations(!initial.borderless)
+    // Frames the webview has not painted yet (launch, heavy video churn) show
+    // this colour, so it starts as X's own from the last run. The page tools
+    // then report the real theme background (XNOWBG:r,g,b) and it stays in
+    // step. --webview-default restores the stock white start.
+    .background_color(launch_background(
+        initial
+            .page_background
+            .filter(|_| launch_config.dark_background),
+        false,
+    ))
     .icon(window_icon)
     .expect("X-Now bundled window icon is invalid")
     .data_directory(profile_data_dir)
@@ -980,7 +1099,8 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
         let kind = classify_new_window(&url);
 
         if kind == NewWindow::SignIn {
-            if is_signed_in() {
+            // Signed in, away from the sign-in pages: not a sign-in.
+            if is_signed_in() && !on_auth_page(&popup_app) {
                 return NewWindowResponse::Deny;
             }
             #[cfg(target_os = "linux")]
@@ -1011,57 +1131,43 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
                 let env = features.opener().environment.clone();
 
                 let blank = url.as_str() == "about:blank";
-                let app_close = popup_app.clone();
-                let label_close = label.clone();
-                let close_once = Arc::new(AtomicBool::new(false));
-                let flag_nav = close_once.clone();
-
-                let builder = WebviewWindowBuilder::new(
-                    &popup_app,
-                    label,
-                    WebviewUrl::External(url.clone()),
-                )
-                .title("X-Now — Sign in")
-                .inner_size(w.max(500.0), h.max(600.0))
-                .center()
-                .background_color(Color(15, 20, 25, 255))
-                .initialization_script(r#"
-                    (function() {
-                        var darkStyle = document.createElement('style');
-                        darkStyle.textContent = 'html, body { background-color: #0f1419 !important; color: #fff !important; }';
-                        (document.head || document.documentElement).appendChild(darkStyle);
-
-                        setInterval(function() {
-                            var host = location.hostname;
-                            var isX = host === 'x.com' || host.endsWith('.x.com') ||
-                                      host === 'twitter.com' || host.endsWith('.twitter.com');
-                            // OAuth redirects back to x.com once the token relay
-                            // (postMessage) has fired — the popup's job is done.
-                            if (isX) window.close();
-                        }, 300);
-                    })();
-                "#)
-                .on_navigation(move |nav_url| {
-                    let is_x = is_x_host(nav_url.host_str().unwrap_or(""));
-                    if is_x && !flag_nav.load(Ordering::Relaxed) {
-                        flag_nav.store(true, Ordering::Relaxed);
-                        let app = app_close.clone();
-                        let label = label_close.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                            if let Some(popup) = app.get_webview_window(&label) {
-                                let _ = popup.close();
+                let finished = AtomicBool::new(false);
+                let main = popup_app.get_webview_window(X_WINDOW_LABEL);
+                let (w, h) = (w.max(500.0), h.max(600.0));
+                let mut builder =
+                    WebviewWindowBuilder::new(&popup_app, label, WebviewUrl::External(url.clone()))
+                        .title("X-Now — Sign in")
+                        .inner_size(w, h)
+                        .center()
+                        .background_color(launch_background(
+                            None,
+                            main.as_ref().is_some_and(os_is_dark),
+                        ))
+                        .on_page_load(move |popup, payload| {
+                            let on_x = is_x_host(payload.url().host_str().unwrap_or(""));
+                            if on_x
+                                && payload.event() == PageLoadEvent::Finished
+                                && !finished.swap(true, Ordering::Relaxed)
+                            {
+                                finish_sign_in_popup(popup);
                             }
-                            if let Some(main) = app.get_webview_window(X_WINDOW_LABEL) {
-                                let _ = main.show();
-                                let _ = main.set_focus();
-                                let _ = main.eval("window.location.reload();");
-                            }
-                        });
-                    }
-                    true
-                })
-                .with_environment(env);
+                        })
+                        .with_environment(env);
+                // Over the main window, on whichever monitor that is.
+                if let Some((position, size, scale)) = main.as_ref().and_then(|main| {
+                    Some((
+                        main.outer_position().ok()?,
+                        main.outer_size().ok()?,
+                        main.scale_factor().ok()?,
+                    ))
+                }) {
+                    let position = position.to_logical::<f64>(scale);
+                    let size = size.to_logical::<f64>(scale);
+                    builder = builder.position(
+                        position.x + (size.width - w) / 2.0,
+                        position.y + ((size.height - h) / 2.0).max(0.0),
+                    );
+                }
 
                 match builder.build() {
                     Ok(popup) => {
@@ -1094,7 +1200,10 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
             });
             NewWindowResponse::Deny
         } else if kind == NewWindow::External {
-            eprintln!("[X-Now] External hyperlink in new window ({}), launching OS default browser...", url);
+            eprintln!(
+                "[X-Now] External hyperlink in new window ({}), launching OS default browser...",
+                url
+            );
             if let Err(error) = open_external_url(browser_app.clone(), url.to_string()) {
                 eprintln!("[X-Now] Could not open the link in the OS browser: {error}");
             }
@@ -1121,7 +1230,10 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
         }
         // Same-window navigation to anything outside X (e.g. a redirect to an
         // external site) is routed to the OS default browser instead.
-        eprintln!("[X-Now] External link intercepted ({}), opening in OS default browser...", url);
+        eprintln!(
+            "[X-Now] External link intercepted ({}), opening in OS default browser...",
+            url
+        );
         let _ = open_external_url(navigation_app.clone(), url.to_string());
         false
     })
@@ -1151,6 +1263,7 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
         // real background color is known/changes.
         if let Some(rgb) = page_title.strip_prefix("XNOWBG:") {
             apply_page_theme_background(&window, rgb);
+            reveal_on_colour(&window);
             sync_cached_title(&window);
             return;
         }
@@ -1205,19 +1318,29 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
             sync_cached_title(&window);
         }
     })
+    .on_page_load(move |window, payload| match payload.event() {
+        PageLoadEvent::Started => guard_window_frame(&window),
+        PageLoadEvent::Finished => {
+            reveal_on_load(&window);
+            PAGE_LOADED.store(true, Ordering::Relaxed);
+            wake_watchdog();
+        }
+    })
     .build()
     .map_err(|error| error.to_string())?;
 
+    if initial.page_background.is_none() && launch_config.dark_background && os_is_dark(&window) {
+        let _ = window.set_background_color(Some(launch_background(None, true)));
+    }
     fit_window_to_work_area_on_monitor(
         &window,
         None,
-        DEFAULT_WINDOW_WIDTH,
-        DEFAULT_WINDOW_HEIGHT,
-        MIN_WINDOW_WIDTH,
-        MIN_WINDOW_HEIGHT,
+        (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+        (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
     );
+    #[cfg(windows)]
+    let _ = window.with_webview(|webview| webview_sleep::block_app_links(&webview));
 
-    let initial = settings::get();
     if initial.zoom_percent != 100 {
         let _ = window.set_zoom(initial.zoom_percent as f64 / 100.0);
     }
@@ -1227,10 +1350,11 @@ pub fn launch_x_internal(app: &AppHandle, start_minimized: bool) -> Result<(), S
     #[cfg(windows)]
     set_big_window_icon(&window);
 
-    if !start_minimized && !start_visible_now {
-        window.show().map_err(|error| error.to_string())?;
-        window.set_focus().map_err(|error| error.to_string())?;
-    }
+    let waiting = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(REVEAL_FALLBACK);
+        reveal(&waiting);
+    });
 
     // Start the playback watchdog exactly once for this window. It polls the
     // REAL window state (minimized/visible) and applies the layered pause /
@@ -1298,6 +1422,17 @@ pub(crate) fn apply_settings_change(
             let _ = window.set_zoom(after.zoom_percent as f64 / 100.0);
         }
         let _ = window.eval("if (window.__xnowSettingsChanged) window.__xnowSettingsChanged();");
+    }
+    if before.borderless != after.borderless {
+        for label in [X_WINDOW_LABEL, DOWNLOADER_WINDOW_LABEL] {
+            if let Some(window) = app.get_webview_window(label) {
+                let _ = window.set_decorations(!after.borderless);
+                let _ = window.eval(&format!(
+                    "if (window.__xnowSetFrame) window.__xnowSetFrame({});",
+                    after.borderless
+                ));
+            }
+        }
     }
     tray::sync_checks(app);
 }
@@ -1374,35 +1509,38 @@ fn sniff_image_extension(head: &[u8]) -> &'static str {
     }
 }
 
-/// Inspects an already-written image file's magic bytes and renames it to a
-/// non-colliding path matching its true extension (never silently overwriting
-/// another saved file when the server ignores `?format=`).
-fn rename_to_sniffed_extension(target_path: &Path) -> PathBuf {
+/// `stem.ext`, or `stem-2.ext` and so on when that name is taken.
+fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let mut candidate = dir.join(format!("{stem}.{ext}"));
+    let mut n = 2u32;
+    while candidate.exists() && n < 10_000 {
+        candidate = dir.join(format!("{stem}-{n}.{ext}"));
+        n += 1;
+    }
+    candidate
+}
+
+fn sniff_file_extension(path: &Path) -> &'static str {
     let mut head = [0_u8; 16];
-    let read = fs::File::open(target_path)
+    let read = fs::File::open(path)
         .and_then(|mut file| file.read(&mut head))
         .unwrap_or(0);
-    let real_ext = sniff_image_extension(&head[..read]);
-    let mut candidate = target_path.with_extension(real_ext);
-    if candidate == target_path {
+    sniff_image_extension(&head[..read])
+}
+
+/// Renames a saved image to match its bytes, because the server may ignore
+/// `?format=`. Never overwrites another file.
+fn rename_to_sniffed_extension(target_path: &Path) -> PathBuf {
+    let real_ext = sniff_file_extension(target_path);
+    if target_path.extension().is_some_and(|ext| ext == real_ext) {
         return target_path.to_path_buf();
     }
-    if candidate.exists() {
-        let stem = target_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("X-Now");
-        let dir = target_path.parent().unwrap_or_else(|| Path::new("."));
-        let mut n = 2u32;
-        while candidate.exists() && n < 1000 {
-            candidate = dir.join(format!("{stem}-{n}.{real_ext}"));
-            n += 1;
-        }
-    }
-    if !candidate.exists() && fs::rename(target_path, &candidate).is_ok() {
-        candidate
-    } else {
-        target_path.to_path_buf()
+    let dir = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target_path.file_stem().and_then(|s| s.to_str());
+    let renamed = unique_path(dir, stem.unwrap_or("X-Now"), real_ext);
+    match fs::rename(target_path, &renamed) {
+        Ok(()) => renamed,
+        Err(_) => target_path.to_path_buf(),
     }
 }
 
@@ -1420,7 +1558,7 @@ fn media_target_path(app: &AppHandle, extension: &str) -> Result<PathBuf, String
     )))
 }
 
-fn validate_mp4_file(path: &PathBuf) -> Result<(), String> {
+fn validate_mp4_file(path: &Path) -> Result<(), String> {
     let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut header = [0_u8; 8];
     file.read_exact(&mut header).map_err(|_| {
@@ -1455,18 +1593,19 @@ async fn download_media(
         .unwrap_or_else(|| "https://x.com/".to_string());
 
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let bytes_len = match downloader::curl_download_file(&url, &referer, None, &target_path) {
-            Ok(len) => len,
-            Err(err) => {
-                eprintln!(
-                    "[X-Now] download_media failed: url={} target={} err={}",
-                    url,
-                    target_path.display(),
-                    err
-                );
-                return Err(err);
-            }
-        };
+        let bytes_len =
+            match downloader::curl_download_file(&url, &referer, &target_path, &|_, _| {}) {
+                Ok(len) => len,
+                Err(err) => {
+                    eprintln!(
+                        "[X-Now] download_media failed: url={} target={} err={}",
+                        url,
+                        target_path.display(),
+                        err
+                    );
+                    return Err(err);
+                }
+            };
         if media_type.eq_ignore_ascii_case("video") {
             if let Err(error) = validate_mp4_file(&target_path) {
                 let _ = fs::remove_file(&target_path);
@@ -1572,12 +1711,8 @@ fn sanitize_path_segment(raw: &str) -> String {
     }
 }
 
-fn downloader_target_path(
-    app: &AppHandle,
-    ext: &str,
-    subfolder: Option<&str>,
-    file_stem: Option<&str>,
-) -> Result<PathBuf, String> {
+/// The X-Now download folder, or a post's own folder inside it.
+fn post_folder(app: &AppHandle, subfolder: Option<&str>) -> Result<PathBuf, String> {
     let mut dir = download_base_dir(app)?.join("X-Now");
     if let Some(sub) = subfolder
         .map(sanitize_path_segment)
@@ -1586,6 +1721,16 @@ fn downloader_target_path(
         dir = dir.join(sub);
     }
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    Ok(dir)
+}
+
+fn downloader_target_path(
+    app: &AppHandle,
+    ext: &str,
+    subfolder: Option<&str>,
+    file_stem: Option<&str>,
+) -> Result<PathBuf, String> {
+    let dir = post_folder(app, subfolder)?;
     let stem = file_stem
         .map(sanitize_path_segment)
         .filter(|s| !s.is_empty())
@@ -1596,15 +1741,7 @@ fn downloader_target_path(
                 .unwrap_or(0);
             format!("X-Now-{ts}")
         });
-    let mut candidate = dir.join(format!("{stem}.{ext}"));
-    if candidate.exists() {
-        let mut n = 2u32;
-        while candidate.exists() && n < 1000 {
-            candidate = dir.join(format!("{stem}-{n}.{ext}"));
-            n += 1;
-        }
-    }
-    Ok(candidate)
+    Ok(unique_path(&dir, &stem, ext))
 }
 
 fn item_slide_stem(base: &str, item_index: usize, item_count: usize) -> String {
@@ -1617,104 +1754,107 @@ fn item_slide_stem(base: &str, item_index: usize, item_count: usize) -> String {
     }
 }
 
-fn x_auth_headers(app: &AppHandle) -> (Option<String>, Option<String>) {
-    let mut pairs = Vec::new();
-    if let Some(win) = app.get_webview_window(X_WINDOW_LABEL) {
-        if let Ok(x_url) = "https://x.com/".parse() {
-            if let Ok(cookies) = win.cookies_for_url(x_url) {
-                for cookie in cookies {
-                    pairs.push((cookie.name().to_string(), cookie.value().to_string()));
-                }
-            }
-        }
-    }
-    downloader::cookie_header_and_ct0_from_pairs(&pairs)
-}
+type Progress<'a> = &'a dyn Fn(u64, Option<u64>);
 
-fn curl_download_to_file(
-    url: &str,
-    referer: &str,
-    cookie_header: Option<&str>,
-    target_path: &Path,
-) -> Result<(), String> {
-    downloader::curl_download_file(url, referer, cookie_header, target_path).map(|_| ())
-}
-
-fn fetch_downloader_media_to_path(
-    url: &str,
+/// Downloads one format to `target`, converting where the format needs it.
+/// Returns the final path, which can differ in extension.
+fn fetch_format(
     kind: &str,
-    target_ext: &str,
+    format: &downloader::VideoFormat,
     referer: &str,
-    cookie_header: Option<&str>,
-    target_path: &Path,
+    target: &Path,
+    progress: Progress,
 ) -> Result<PathBuf, String> {
-    if kind == "video" || kind == "gif" {
-        if url.contains(".m3u8") {
-            let ffmpeg = downloader::find_ffmpeg_binary()
-                .ok_or_else(|| "FFmpeg is required to download HLS video streams.".to_string())?;
-            downloader::download_hls_to_mp4_ffmpeg(&ffmpeg, url, target_path)?;
-            validate_mp4_file(&target_path.to_path_buf()).map_err(|e| {
-                let _ = fs::remove_file(target_path);
-                e
-            })?;
-            return Ok(target_path.to_path_buf());
-        }
-        if kind == "gif" && target_ext == "gif" {
-            let ffmpeg = downloader::find_ffmpeg_binary()
-                .ok_or_else(|| "FFmpeg is required to export .gif files.".to_string())?;
-            let temp_mp4 = downloader::unique_temp_media_path("gif-src", "mp4");
-            curl_download_to_file(url, referer, cookie_header, &temp_mp4)?;
-            let res = downloader::convert_mp4_to_gif_ffmpeg(&ffmpeg, &temp_mp4, target_path);
-            let _ = fs::remove_file(&temp_mp4);
-            res?;
-            return Ok(target_path.to_path_buf());
-        }
-        curl_download_to_file(url, referer, cookie_header, target_path)?;
-        if let Err(err) = validate_mp4_file(&target_path.to_path_buf()) {
-            let _ = fs::remove_file(target_path);
-            return Err(err);
-        }
-        return Ok(target_path.to_path_buf());
+    let url = &format.video_url;
+    if url.contains(".m3u8") {
+        let ffmpeg =
+            downloader::find_ffmpeg_binary().ok_or("Install FFmpeg to save this video stream.")?;
+        downloader::download_hls_to_mp4_ffmpeg(&ffmpeg, url, target)?;
+    } else if format.ext == "gif" {
+        let ffmpeg = downloader::find_ffmpeg_binary().ok_or("Install FFmpeg to save a GIF.")?;
+        let source = downloader::unique_temp_media_path("gif-src", "mp4");
+        downloader::curl_download_file(url, referer, &source, progress)?;
+        let made = downloader::convert_mp4_to_gif_ffmpeg(&ffmpeg, &source, target);
+        let _ = fs::remove_file(&source);
+        made?;
+        return Ok(target.to_path_buf());
+    } else {
+        downloader::curl_download_file(url, referer, target, progress)?;
     }
-
-    curl_download_to_file(url, referer, cookie_header, target_path)?;
-    if matches!(target_ext, "jpg" | "png") {
-        let mut head = [0_u8; 16];
-        let read = fs::File::open(target_path)
-            .and_then(|mut file| file.read(&mut head))
-            .unwrap_or(0);
-        let actual_ext = sniff_image_extension(&head[..read]);
-        if actual_ext != target_ext {
-            if let Some(ffmpeg) = downloader::find_ffmpeg_binary() {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let stem_name = target_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("xnow-img");
-                let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
-                let temp_raw = parent.join(format!(".{stem_name}.{ts}.{actual_ext}"));
-                if fs::rename(target_path, &temp_raw).is_ok() {
-                    let conv = downloader::convert_image_ffmpeg(
-                        &ffmpeg,
-                        &temp_raw,
-                        target_path,
-                        target_ext,
-                    );
-                    if conv.is_ok() {
-                        let _ = fs::remove_file(&temp_raw);
-                        return Ok(target_path.to_path_buf());
-                    }
-                    let _ = fs::rename(&temp_raw, target_path);
-                }
+    if kind != "image" {
+        return match validate_mp4_file(target) {
+            Ok(()) => Ok(target.to_path_buf()),
+            Err(error) => {
+                let _ = fs::remove_file(target);
+                Err(error)
             }
-        } else {
-            return Ok(target_path.to_path_buf());
+        };
+    }
+    // The server sent another image format than asked for: convert it, or at
+    // least give the file its true extension.
+    if sniff_file_extension(target) != format.ext {
+        if let Some(ffmpeg) = downloader::find_ffmpeg_binary() {
+            let source = downloader::unique_temp_media_path("image-src", "tmp");
+            if fs::copy(target, &source).is_ok()
+                && downloader::convert_image_ffmpeg(&ffmpeg, &source, target).is_ok()
+            {
+                let _ = fs::remove_file(&source);
+                return Ok(target.to_path_buf());
+            }
+            let _ = fs::remove_file(&source);
         }
     }
-    Ok(rename_to_sniffed_extension(target_path))
+    Ok(rename_to_sniffed_extension(target))
+}
+
+/// Saves one item, starting with the chosen format. When X refuses that file,
+/// the next best one is tried; the second value names it, so the user is told.
+fn save_item(
+    item: &downloader::MediaItemSpec,
+    format_id: Option<&str>,
+    dir: &Path,
+    stem: &str,
+    referer: &str,
+    progress: Progress,
+) -> Result<(PathBuf, Option<String>), String> {
+    let chosen = format_id
+        .and_then(|id| item.formats.iter().find(|format| format.id == id))
+        .or_else(|| item.formats.first())
+        .ok_or_else(|| {
+            item.note
+                .clone()
+                .unwrap_or_else(|| "X offers no file for this item.".to_string())
+        })?;
+    let others = item.formats.iter().filter(|format| {
+        format.id != chosen.id && (item.kind == "image" || format.ext == chosen.ext)
+    });
+    let mut first_error = None;
+    for format in std::iter::once(chosen).chain(others) {
+        let target = unique_path(dir, stem, &format.ext);
+        match fetch_format(&item.kind, format, referer, &target, progress) {
+            Ok(path) => {
+                let instead = (format.id != chosen.id).then(|| {
+                    format!(
+                        "X did not send {}. Saved {} instead.",
+                        chosen.label, format.label
+                    )
+                });
+                return Ok((path, instead));
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| "The download failed.".to_string()))
+}
+
+fn record_kind(kind: &str) -> &'static str {
+    if kind == "image" {
+        "image"
+    } else {
+        "video"
+    }
 }
 
 #[tauri::command]
@@ -1727,232 +1867,249 @@ pub fn open_downloader_window_internal(
     app: &AppHandle,
     url: Option<String>,
     payload_json: Option<String>,
-    item_index: Option<usize>,
     item_hint: Option<String>,
     theme: Option<String>,
 ) -> Result<(), String> {
-    let clean_url = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let clean_payload = payload_json
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let clean_hint = item_hint
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let clean_theme = theme
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if clean_url.is_some()
-        || clean_payload.is_some()
-        || item_index.is_some()
-        || clean_hint.is_some()
-        || clean_theme.is_some()
-    {
-        let probe_state = app.state::<downloader::DownloaderProbeState>();
-        probe_state.set_pending_open(Some(downloader::PendingDownloadOpen {
-            url: clean_url.unwrap_or_default(),
-            payload_json: clean_payload,
-            item_index,
-            item_hint: clean_hint,
-            theme: clean_theme,
-        }));
-    }
+    let clean = |text: Option<String>| text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // The tray sends no theme; X's own colour from the last report fills in.
+    let theme = clean(theme)
+        .or_else(|| settings::read(|s| s.page_background).map(|rgb| theme_name(rgb).to_string()));
+    let open = downloader::PendingDownloadOpen {
+        url: clean(url).unwrap_or_default(),
+        payload_json: clean(payload_json),
+        item_hint: clean(item_hint),
+        theme,
+    };
+    *app.state::<PendingOpen>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(open);
 
     let x_monitor = app
         .get_webview_window(X_WINDOW_LABEL)
         .and_then(|w| w.current_monitor().ok().flatten());
 
     if let Some(window) = app.get_webview_window(DOWNLOADER_WINDOW_LABEL) {
-        let hidden_or_min =
-            !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false);
-        let _ = window.unminimize();
-        if hidden_or_min {
-            fit_window_to_work_area_on_monitor(
-                &window,
-                x_monitor,
-                DOWNLOADER_WINDOW_WIDTH,
-                DOWNLOADER_WINDOW_HEIGHT,
-                DOWNLOADER_MIN_WIDTH,
-                DOWNLOADER_MIN_HEIGHT,
-            );
-        }
-        let _ = window.show();
-        let _ = window.set_focus();
+        bring_to_front(&window);
         let _ = window
             .eval("if (window.__xnowLoadDownloaderContext) window.__xnowLoadDownloaderContext();");
         return Ok(());
     }
 
-    let dl_visible_now = cfg!(target_os = "linux");
-    let dl_win = WebviewWindowBuilder::new(
+    let visible_now = cfg!(target_os = "linux");
+    let (page_background, borderless) = settings::read(|s| (s.page_background, s.borderless));
+    // In the address, so the first frame already has the right colours.
+    let start_theme = page_background.map_or("black", theme_name);
+    let window = WebviewWindowBuilder::new(
         app,
         DOWNLOADER_WINDOW_LABEL,
-        WebviewUrl::App("downloader.html".into()),
+        WebviewUrl::App(format!("downloader.html?theme={start_theme}").into()),
     )
     .title("X-Now Downloader")
     .inner_size(DOWNLOADER_WINDOW_WIDTH, DOWNLOADER_WINDOW_HEIGHT)
-    .min_inner_size(DOWNLOADER_MIN_WIDTH, DOWNLOADER_MIN_HEIGHT)
     .resizable(true)
     .center()
-    .visible(dl_visible_now)
-    .background_color(Color(15, 20, 25, 255))
+    .visible(visible_now)
+    .decorations(!borderless)
+    .background_color(launch_background(page_background, true))
+    // Shown once its page is drawn, so it never opens as an empty rectangle.
+    .on_page_load(|window, payload| {
+        if payload.event() == PageLoadEvent::Finished && !window.is_visible().unwrap_or(false) {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    })
     .build()
     .map_err(|error| error.to_string())?;
     fit_window_to_work_area_on_monitor(
-        &dl_win,
+        &window,
         x_monitor,
-        DOWNLOADER_WINDOW_WIDTH,
-        DOWNLOADER_WINDOW_HEIGHT,
-        DOWNLOADER_MIN_WIDTH,
-        DOWNLOADER_MIN_HEIGHT,
+        (DOWNLOADER_WINDOW_WIDTH, DOWNLOADER_WINDOW_HEIGHT),
+        (DOWNLOADER_MIN_WIDTH, DOWNLOADER_MIN_HEIGHT),
     );
-    if !dl_visible_now {
-        let _ = dl_win.show();
-        let _ = dl_win.set_focus();
-    }
     Ok(())
 }
+
+/// What the Downloader window should show when it next asks.
+#[derive(Default)]
+struct PendingOpen(Mutex<Option<downloader::PendingDownloadOpen>>);
 
 #[tauri::command]
 async fn open_downloader_window(
     app: AppHandle,
     url: Option<String>,
     payload_json: Option<String>,
-    item_index: Option<usize>,
     item_hint: Option<String>,
     theme: Option<String>,
 ) -> Result<(), String> {
-    open_downloader_window_internal(&app, url, payload_json, item_index, item_hint, theme)
+    open_downloader_window_internal(&app, url, payload_json, item_hint, theme)
 }
 
 #[tauri::command]
 fn take_pending_downloader_context(
-    state: tauri::State<'_, downloader::DownloaderProbeState>,
+    state: tauri::State<'_, PendingOpen>,
 ) -> Option<downloader::PendingDownloadOpen> {
-    state.take_pending_open()
+    state.0.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-#[tauri::command]
-fn submit_downloader_probe(
-    state: tauri::State<'_, downloader::DownloaderProbeState>,
-    request_id: String,
-    payload_json: String,
-) -> bool {
-    state.resolve_probe(&request_id, payload_json)
+/// Closes the hidden window however the lookup ends.
+struct ProbeWindow(tauri::WebviewWindow);
+impl Drop for ProbeWindow {
+    fn drop(&mut self) {
+        let _ = self.0.destroy();
+    }
 }
 
-async fn probe_post_via_x_window(
+/// Opens the post in a hidden, silent window with the user's X session, and
+/// reads the post data X sends to its own page. Works for any post X would show
+/// the user, whether or not it is on screen.
+async fn look_up_post(
     app: &AppHandle,
-    probe_state: &tauri::State<'_, downloader::DownloaderProbeState>,
-    clean_input: &str,
-    tweet_id: Option<&str>,
-    username_hint: Option<&str>,
+    link: &downloader::PostLink,
     has_ffmpeg: bool,
-) -> Option<downloader::InspectedPost> {
-    let x_win = app.get_webview_window(X_WINDOW_LABEL)?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let request_id = format!("probe-{nanos}");
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    probe_state.register_probe(request_id.clone(), tx);
+) -> Result<downloader::Lookup, String> {
+    static PROBES: AtomicU32 = AtomicU32::new(0);
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+    let label = format!("x-probe-{}", PROBES.fetch_add(1, Ordering::Relaxed));
+    let user = link.username.as_deref().unwrap_or("i");
+    let url = Url::parse(&format!("https://x.com/{user}/status/{}", link.id))
+        .map_err(|error| error.to_string())?;
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+        .title("X-Now")
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        // The same profile needs the same browser arguments as the main window.
+        .data_directory(x_data_directory(app)?)
+        .additional_browser_args(&resolve_launch_config(std::env::args()).webview_args)
+        .initialization_script(include_str!("../../frontend/x-probe.js"))
+        .on_navigation(|url| is_allowed_in_page_navigation(url))
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()
+        .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let _ = window.with_webview(|webview| webview_sleep::block_app_links(&webview));
+    let window = ProbeWindow(window);
 
-    let url_json = serde_json::to_string(clean_input).ok()?;
-    let req_json = serde_json::to_string(&request_id).ok()?;
-    let script = format!(
-        "if (window.__xnowTools && window.__xnowTools.probePostForDownloader) window.__xnowTools.probePostForDownloader({req_json}, {url_json});"
-    );
-    if x_win.eval(&script).is_err() {
-        probe_state.cancel_probe(&request_id);
-        return None;
+    let started = std::time::Instant::now();
+    let mut page_answered = false;
+    while started.elapsed() < LIMIT {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        let asked = window.0.eval_with_callback(
+            "window.__xnowProbe ? window.__xnowProbe() : null",
+            move |answer| {
+                if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(answer);
+                }
+            },
+        );
+        asked.map_err(|error| error.to_string())?;
+        let wait = std::time::Duration::from_secs(2);
+        let Ok(Ok(answer)) = tokio::time::timeout(wait, rx).await else {
+            continue;
+        };
+        let Ok(answers) = serde_json::from_str::<Vec<String>>(&answer) else {
+            continue;
+        };
+        page_answered |= !answers.is_empty();
+        if let Some(lookup) = answers
+            .iter()
+            .find_map(|raw| downloader::extract_post(raw, &link.id, has_ffmpeg))
+        {
+            return Ok(lookup);
+        }
     }
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(12), rx).await;
-    probe_state.cancel_probe(&request_id);
-    if let Ok(Ok(raw_payload)) = waited {
-        return downloader::extract_post_from_json_text(&raw_payload, tweet_id, has_ffmpeg)
-            .or_else(|| {
-                downloader::extract_post_from_html(
-                    &raw_payload,
-                    tweet_id,
-                    username_hint,
-                    has_ffmpeg,
-                )
-            });
+    Err(if page_answered {
+        "X did not show this post. Open it in the main window to check that you can see it."
+    } else {
+        "X did not answer. Check your internet connection, then try again."
     }
-    None
+    .to_string())
+}
+
+/// The post behind a link. `payload_json` is what the page already knew about
+/// it: X's own post data answers at once, and what was read off the screen is
+/// kept for when X does not answer.
+async fn resolve_post(
+    app: &AppHandle,
+    url: &str,
+    payload_json: Option<&str>,
+    item_hint: Option<&str>,
+) -> Result<downloader::InspectedPost, String> {
+    use downloader::Lookup;
+    let has_ffmpeg = downloader::find_ffmpeg_binary().is_some();
+    let link = downloader::parse_post_link(url)
+        .ok_or("That is not a link to an X post. It should look like x.com/name/status/123.")?;
+    let known = payload_json.and_then(|raw| downloader::extract_post(raw, &link.id, has_ffmpeg));
+    let mut post = if let Some(Lookup::Found(post)) = known {
+        post
+    } else {
+        let on_screen = payload_json
+            .and_then(|raw| downloader::post_from_page(raw, has_ffmpeg))
+            .filter(|post| post.tweet_id == link.id);
+        match (look_up_post(app, &link, has_ffmpeg).await, on_screen) {
+            (Ok(Lookup::Found(post)), _) | (_, Some(post)) => post,
+            (Ok(Lookup::NoMedia(post)), None) => post,
+            (Ok(Lookup::Unavailable(reason)) | Err(reason), None) => return Err(reason),
+        }
+    };
+    post.selected_item = item_hint
+        .and_then(|hint| downloader::item_for_hint(&post.items, hint))
+        .or(link.item)
+        .filter(|index| *index < post.items.len())
+        .unwrap_or(0);
+    post.file_stem = post_stem(&post);
+    Ok(post)
+}
+
+fn post_stem(post: &downloader::InspectedPost) -> String {
+    downloader::build_source_filename_stem(&post.username, &post.created_at, &post.tweet_id)
+}
+
+fn post_referer(post: &downloader::InspectedPost) -> String {
+    if is_safe_http_url(&post.post_url) {
+        post.post_url.clone()
+    } else {
+        "https://x.com/".to_string()
+    }
 }
 
 #[tauri::command]
 async fn inspect_x_post(
     app: AppHandle,
-    probe_state: tauri::State<'_, downloader::DownloaderProbeState>,
     url: String,
     seed_payload_json: Option<String>,
+    item_hint: Option<String>,
 ) -> Result<downloader::InspectedPost, String> {
-    let clean_input = url.trim().to_string();
-    let tweet_id = downloader::tweet_id_from_url(&clean_input);
-    let user_hint = downloader::username_from_url(&clean_input);
-    let has_ffmpeg = downloader::find_ffmpeg_binary().is_some();
-
-    let seed_post = seed_payload_json
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|seed| {
-            downloader::extract_post_from_json_text(seed, tweet_id.as_deref(), has_ffmpeg)
-        });
-
-    let (cookie_header, ct0_token) = x_auth_headers(&app);
-    let input_for_http = clean_input.clone();
-    let http_res = tauri::async_runtime::spawn_blocking(move || {
-        downloader::inspect_via_http_cascade(
-            &input_for_http,
-            cookie_header.as_deref(),
-            ct0_token.as_deref(),
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    if let Ok(post) = http_res {
-        let mut best = match seed_post {
-            Some(seed) => downloader::pick_richer_inspected_post(post, seed),
-            None => post,
-        };
-        if best.username.is_empty() && best.items.len() <= 1 {
-            if let Some(probed) = probe_post_via_x_window(
-                &app,
-                &probe_state,
-                &clean_input,
-                tweet_id.as_deref(),
-                user_hint.as_deref(),
-                has_ffmpeg,
-            )
-            .await
-            {
-                best = downloader::pick_richer_inspected_post(best, probed);
-            }
-        }
-        return Ok(best);
-    }
-
-    if let Some(post) = seed_post {
-        return Ok(post);
-    }
-
-    if let Some(post) = probe_post_via_x_window(
+    resolve_post(
         &app,
-        &probe_state,
-        &clean_input,
-        tweet_id.as_deref(),
-        user_hint.as_deref(),
-        has_ffmpeg,
+        &url,
+        seed_payload_json.as_deref(),
+        item_hint.as_deref(),
     )
     .await
-    {
-        return Ok(post);
-    }
+}
 
-    http_res
+/// "Save video" from the page: finds the best file of the clicked item through
+/// its post, because X's player itself exposes only a stream.
+#[tauri::command]
+async fn save_post_media(
+    app: AppHandle,
+    url: String,
+    payload_json: Option<String>,
+    item_hint: Option<String>,
+) -> Result<String, String> {
+    let post = resolve_post(&app, &url, payload_json.as_deref(), item_hint.as_deref()).await?;
+    let index = post.selected_item;
+    let outcome =
+        download_post_selection(app, post, index, None, "single".to_string(), None).await?;
+    outcome
+        .saved_paths
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Nothing was saved.".to_string())
 }
 
 #[tauri::command]
@@ -1960,30 +2117,35 @@ async fn save_post_text(
     app: AppHandle,
     post: downloader::InspectedPost,
     custom_text: Option<String>,
-    subfolder: Option<String>,
-    file_stem: Option<String>,
 ) -> Result<String, String> {
-    let mut final_post = post;
-    if let Some(txt) = custom_text {
-        final_post.text = txt;
+    let mut post = post;
+    if let Some(text) = custom_text {
+        post.text = text;
     }
-    let stem = file_stem.unwrap_or_else(|| {
-        downloader::build_source_filename_stem(
-            &final_post.username,
-            &final_post.created_at,
-            &final_post.tweet_id,
-        )
-    });
-    let doc = downloader::format_post_document(&final_post);
-    let target_path = downloader_target_path(&app, "txt", subfolder.as_deref(), Some(&stem))?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        fs::write(&target_path, doc.as_bytes()).map_err(|e| e.to_string())?;
-        Ok(target_path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    write_beside(
+        &app,
+        None,
+        &post_stem(&post),
+        "txt",
+        downloader::format_post_document(&post),
+    )
 }
 
+/// Writes a small text file into the X-Now folder or a post's own folder.
+fn write_beside(
+    app: &AppHandle,
+    subfolder: Option<&str>,
+    stem: &str,
+    ext: &str,
+    text: String,
+) -> Result<String, String> {
+    let path = downloader_target_path(app, ext, subfolder, Some(stem))?;
+    fs::write(&path, text).map_err(|error| error.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Saves from a post. `mode` is `single`, `audio`, `text` or `bundle` (every
+/// item, the text and the details, in a folder of their own).
 #[tauri::command]
 async fn download_post_selection(
     app: AppHandle,
@@ -1993,323 +2155,157 @@ async fn download_post_selection(
     mode: String,
     custom_text: Option<String>,
 ) -> Result<downloader::DownloadOutcome, String> {
-    let mut final_post = post;
-    if let Some(txt) = custom_text {
-        final_post.text = txt;
+    let mut post = post;
+    if let Some(text) = custom_text {
+        post.text = text;
     }
-    if mode.eq_ignore_ascii_case("text") || mode.eq_ignore_ascii_case("caption") {
-        let text_path = save_post_text(app, final_post, None, None, None).await?;
-        return Ok(downloader::DownloadOutcome {
-            saved_paths: Vec::new(),
-            text_path: Some(text_path),
-            metadata_path: None,
-            subfolder: None,
-            warning: None,
-        });
+    let mut outcome = downloader::DownloadOutcome::default();
+    if mode == "text" {
+        outcome.text_path = Some(save_post_text(app, post, None).await?);
+        return Ok(outcome);
     }
-    if final_post.items.is_empty() {
-        return Err("No downloadable media items found in this X post.".to_string());
-    }
-
-    let referer = if is_safe_http_url(&final_post.post_url) {
-        final_post.post_url.clone()
-    } else {
-        "https://x.com/".to_string()
-    };
-    let (cookie_header, _) = x_auth_headers(&app);
-
-    if mode.eq_ignore_ascii_case("audio") {
-        let item = final_post
-            .items
-            .get(item_index)
-            .or_else(|| final_post.items.first())
-            .ok_or_else(|| "Selected media item not found.".to_string())?;
-        if item.kind != "video" {
-            return Err("Audio Only (.m4a) is available for video items.".to_string());
-        }
-        let chosen = format_id
-            .as_deref()
-            .and_then(|id| item.formats.iter().find(|f| f.id == id))
-            .or_else(|| item.formats.first())
-            .ok_or_else(|| "No downloadable video stream found.".to_string())?;
-        let ffmpeg = downloader::find_ffmpeg_binary()
-            .ok_or_else(|| "FFmpeg is required to extract Audio Only (.m4a) files.".to_string())?;
-        let base_stem = downloader::build_source_filename_stem(
-            &final_post.username,
-            &final_post.created_at,
-            &final_post.tweet_id,
-        );
-        let stem = item_slide_stem(&base_stem, item.index, final_post.items.len());
-        let target_path = downloader_target_path(&app, "m4a", None, Some(&stem))?;
-        let target_str = target_path.to_string_lossy().into_owned();
-        let src_url = chosen.video_url.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            let temp_v = downloader::unique_temp_media_path("xaudio", "mp4");
-            if src_url.contains(".m3u8") {
-                downloader::download_hls_to_mp4_ffmpeg(&ffmpeg, &src_url, &temp_v)?;
-            } else {
-                curl_download_to_file(&src_url, &referer, cookie_header.as_deref(), &temp_v)?;
-            }
-            let res = downloader::extract_audio_aac_m4a_ffmpeg(&ffmpeg, &temp_v, &target_path);
-            let _ = fs::remove_file(&temp_v);
-            res
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        settings::record_save("audio", &target_str);
-        return Ok(downloader::DownloadOutcome {
-            saved_paths: vec![target_str],
-            text_path: None,
-            metadata_path: None,
-            subfolder: None,
-            warning: None,
-        });
-    }
-
-    if mode.eq_ignore_ascii_case("single") {
-        let item = final_post
-            .items
-            .get(item_index)
-            .or_else(|| final_post.items.first())
-            .ok_or_else(|| "Selected media item not found.".to_string())?;
-        let chosen = format_id
-            .as_deref()
-            .and_then(|id| item.formats.iter().find(|f| f.id == id))
-            .or_else(|| item.formats.first())
-            .ok_or_else(|| "No downloadable format available for this item.".to_string())?;
-
-        let base_stem = downloader::build_source_filename_stem(
-            &final_post.username,
-            &final_post.created_at,
-            &final_post.tweet_id,
-        );
-        let stem = item_slide_stem(&base_stem, item.index, final_post.items.len());
-        let target_path = downloader_target_path(&app, &chosen.ext, None, Some(&stem))?;
-        let kind = item.kind.clone();
-        let ext = chosen.ext.clone();
-        let candidates: Vec<(String, String)> =
-            std::iter::once((chosen.video_url.clone(), ext.clone()))
-                .chain(
-                    item.formats
-                        .iter()
-                        .filter(|f| {
-                            f.video_url != chosen.video_url
-                                && (kind == "image" || f.ext == chosen.ext)
-                        })
-                        .map(|f| (f.video_url.clone(), f.ext.clone())),
-                )
-                .collect();
-
-        let saved_path =
-            tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
-                let mut last_err = String::new();
-                for (cand_url, cand_ext) in candidates {
-                    let mut cand_target = target_path.with_extension(&cand_ext);
-                    if cand_target != target_path && cand_target.exists() {
-                        let base = target_path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("X-Now");
-                        let dir = target_path.parent().unwrap_or_else(|| Path::new("."));
-                        let mut n = 2u32;
-                        while cand_target.exists() && n < 1000 {
-                            cand_target = dir.join(format!("{base}-{n}.{cand_ext}"));
-                            n += 1;
-                        }
-                    }
-                    match fetch_downloader_media_to_path(
-                        &cand_url,
-                        &kind,
-                        &cand_ext,
-                        &referer,
-                        cookie_header.as_deref(),
-                        &cand_target,
-                    ) {
-                        Ok(final_p) => return Ok(final_p),
-                        Err(e) => {
-                            last_err = e;
-                            let _ = fs::remove_file(&cand_target);
-                        }
-                    }
-                }
-                Err(if last_err.is_empty() {
-                    "Download failed.".to_string()
-                } else {
-                    last_err
-                })
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-
-        let saved_str = saved_path.to_string_lossy().into_owned();
-        let record_kind = if item.kind == "video" || item.kind == "gif" {
-            "video"
-        } else {
-            "image"
-        };
-        settings::record_save(record_kind, &saved_str);
-        return Ok(downloader::DownloadOutcome {
-            saved_paths: vec![saved_str],
-            text_path: None,
-            metadata_path: None,
-            subfolder: None,
-            warning: None,
-        });
-    }
-
-    // Bundle mode: download all media items + post.txt + metadata.json into subfolder.
-    let post_stem = downloader::build_source_filename_stem(
-        &final_post.username,
-        &final_post.created_at,
-        &final_post.tweet_id,
-    );
-    let subfolder = post_stem.clone();
-    let item_count = final_post.items.len();
-    let mut indexed_results: Vec<(usize, String, Result<PathBuf, String>)> =
-        Vec::with_capacity(item_count);
-    let mut join_set = tokio::task::JoinSet::new();
-
-    let emit_progress = |completed: usize| {
-        if let Some(dl_win) = app.get_webview_window(DOWNLOADER_WINDOW_LABEL) {
-            let _ = dl_win.emit(
-                "downloader-progress",
-                serde_json::json!({ "completed": completed, "total": item_count }),
-            );
-        }
+    let referer = post_referer(&post);
+    let stem = post_stem(&post);
+    let count = post.items.len();
+    let report = |payload: serde_json::Value| {
+        let _ = app.emit_to(DOWNLOADER_WINDOW_LABEL, "downloader-progress", payload);
     };
 
-    for (idx, item) in final_post.items.iter().enumerate() {
-        let chosen = if idx == item_index {
-            format_id
-                .as_deref()
-                .and_then(|id| item.formats.iter().find(|f| f.id == id))
-                .or_else(|| item.formats.first())
-        } else {
-            item.formats.first()
-        };
-        let Some(fmt) = chosen else {
-            continue;
-        };
-        let stem = item_slide_stem(&post_stem, idx, item_count);
-        let target_path = downloader_target_path(&app, &fmt.ext, Some(&subfolder), Some(&stem))?;
-        let kind = item.kind.clone();
-        let v_url = fmt.video_url.clone();
-        let ext = fmt.ext.clone();
-        let ref_clone = referer.clone();
-        let cookie_clone = cookie_header.clone();
-
-        while join_set.len() >= 6 {
-            if let Some(joined) = join_set.join_next().await {
-                indexed_results.push(joined.map_err(|e| e.to_string())?);
-                emit_progress(indexed_results.len());
-            }
-        }
-        join_set.spawn_blocking(move || {
-            let res = fetch_downloader_media_to_path(
-                &v_url,
-                &kind,
-                &ext,
-                &ref_clone,
-                cookie_clone.as_deref(),
-                &target_path,
-            );
-            (idx, kind, res)
-        });
-    }
-
-    while let Some(joined) = join_set.join_next().await {
-        indexed_results.push(joined.map_err(|e| e.to_string())?);
-        emit_progress(indexed_results.len());
-    }
-
-    indexed_results.sort_by_key(|(idx, _, _)| *idx);
-    let mut saved_paths = Vec::new();
-    let mut failed_items = Vec::new();
-    let mut first_err = None;
-    for (idx, kind, res) in indexed_results {
-        match res {
-            Ok(p) => {
-                let s = p.to_string_lossy().into_owned();
-                let record_kind = if kind == "video" || kind == "gif" {
-                    "video"
-                } else {
-                    "image"
+    if mode == "bundle" {
+        let dir = post_folder(&app, Some(&stem))?;
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut waiting = post.items.clone().into_iter().enumerate();
+        let mut results = Vec::with_capacity(count);
+        loop {
+            while jobs.len() < 4 {
+                let Some((index, item)) = waiting.next() else {
+                    break;
                 };
-                settings::record_save(record_kind, &s);
-                saved_paths.push(s);
+                let format_id = format_id.clone().filter(|_| index == item_index);
+                let item_stem = item_slide_stem(&stem, index, count);
+                let (dir, referer) = (dir.clone(), referer.clone());
+                jobs.spawn_blocking(move || {
+                    let saved = save_item(
+                        &item,
+                        format_id.as_deref(),
+                        &dir,
+                        &item_stem,
+                        &referer,
+                        &|_, _| {},
+                    );
+                    (index, item.kind, saved)
+                });
             }
-            Err(e) => {
-                failed_items.push((idx + 1).to_string());
-                if first_err.is_none() {
-                    first_err = Some(e);
+            let Some(joined) = jobs.join_next().await else {
+                break;
+            };
+            results.push(joined.map_err(|error| error.to_string())?);
+            report(serde_json::json!({ "completed": results.len(), "total": count }));
+        }
+        results.sort_by_key(|(index, _, _)| *index);
+        let mut problems = Vec::new();
+        for (index, kind, saved) in results {
+            match saved {
+                Ok((path, instead)) => {
+                    let path = path.to_string_lossy().into_owned();
+                    settings::record_save(record_kind(&kind), &path);
+                    outcome.saved_paths.push(path);
+                    problems.extend(instead.map(|text| format!("Item {}: {text}", index + 1)));
                 }
+                Err(error) => problems.push(format!("Item {}: {error}", index + 1)),
             }
         }
-    }
-
-    let warning = if !failed_items.is_empty() {
-        Some(format!(
-            "Items [{}] failed ({}).",
-            failed_items.join(", "),
-            first_err.unwrap_or_default()
-        ))
-    } else {
-        None
-    };
-
-    let text_path = save_post_text(
-        app.clone(),
-        final_post.clone(),
-        None,
-        Some(subfolder.clone()),
-        Some("post".to_string()),
-    )
-    .await
-    .ok();
-
-    let metadata_path = match downloader::build_metadata_json(&final_post) {
-        Ok(meta_json) => {
-            if let Ok(meta_target) =
-                downloader_target_path(&app, "json", Some(&subfolder), Some("metadata"))
-            {
-                tauri::async_runtime::spawn_blocking(move || {
-                    fs::write(&meta_target, meta_json.as_bytes()).ok()?;
-                    Some(meta_target.to_string_lossy().into_owned())
-                })
-                .await
-                .ok()
-                .flatten()
+        if outcome.saved_paths.is_empty() {
+            // Leaves no empty folder behind; a folder with files in it stays.
+            let _ = fs::remove_dir(&dir);
+            return Err(if problems.is_empty() {
+                "This post has no media to save.".to_string()
             } else {
-                None
-            }
+                problems.join(" ")
+            });
         }
-        Err(_) => None,
-    };
-
-    if saved_paths.is_empty() && text_path.is_none() {
-        return Err(warning.unwrap_or_else(|| "Post download failed.".to_string()));
+        let text = downloader::format_post_document(&post);
+        match write_beside(&app, Some(&stem), "post", "txt", text) {
+            Ok(path) => outcome.text_path = Some(path),
+            Err(error) => problems.push(format!("Post text: {error}")),
+        }
+        match downloader::build_metadata_json(&post)
+            .and_then(|json| write_beside(&app, Some(&stem), "metadata", "json", json))
+        {
+            Ok(path) => outcome.metadata_path = Some(path),
+            Err(error) => problems.push(format!("Post details: {error}")),
+        }
+        outcome.subfolder = Some(stem);
+        outcome.warning = (!problems.is_empty()).then(|| problems.join(" "));
+        return Ok(outcome);
     }
 
-    Ok(downloader::DownloadOutcome {
-        saved_paths,
-        text_path,
-        metadata_path,
-        subfolder: Some(subfolder),
-        warning,
+    let item = post
+        .items
+        .get(item_index)
+        .cloned()
+        .ok_or("This post has no media to save.")?;
+    let stem = item_slide_stem(&stem, item_index, count);
+    let dir = post_folder(&app, None)?;
+    let progress_app = app.clone();
+    let progress = move |received: u64, size: Option<u64>| {
+        let _ = progress_app.emit_to(
+            DOWNLOADER_WINDOW_LABEL,
+            "downloader-progress",
+            serde_json::json!({ "received": received, "size": size }),
+        );
+    };
+    let kind = item.kind.clone();
+    let audio = mode == "audio";
+    if audio && kind != "video" {
+        return Err("Only videos have sound to save.".to_string());
+    }
+    let (path, warning) = tauri::async_runtime::spawn_blocking(move || {
+        if !audio {
+            return save_item(
+                &item,
+                format_id.as_deref(),
+                &dir,
+                &stem,
+                &referer,
+                &progress,
+            );
+        }
+        let ffmpeg =
+            downloader::find_ffmpeg_binary().ok_or("Install FFmpeg to save only the sound.")?;
+        // The sound is the same in every size, so take the smallest file.
+        let smallest = item.formats.last().map(|format| format.id.clone());
+        let (video, _) = save_item(
+            &item,
+            smallest.as_deref(),
+            &std::env::temp_dir(),
+            &format!("xnow-audio-{stem}"),
+            &referer,
+            &progress,
+        )?;
+        let target = unique_path(&dir, &stem, "m4a");
+        let made = downloader::extract_audio_aac_m4a_ffmpeg(&ffmpeg, &video, &target);
+        let _ = fs::remove_file(&video);
+        made.map(|()| (target, None))
     })
+    .await
+    .map_err(|error| error.to_string())??;
+    let path = path.to_string_lossy().into_owned();
+    settings::record_save(if audio { "audio" } else { record_kind(&kind) }, &path);
+    outcome.saved_paths.push(path);
+    outcome.warning = warning;
+    Ok(outcome)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(downloader::DownloaderProbeState::default())
+        .manage(PendingOpen::default())
         // A second launch brings the running window forward instead of starting a
         // second process, which would share the profile and fight over settings.json.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window(X_WINDOW_LABEL) {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+                bring_to_front(&window);
             }
         }))
         .plugin(tauri_plugin_shell::init())
@@ -2331,21 +2327,23 @@ pub fn run() {
             open_downloader_window,
             take_pending_downloader_context,
             inspect_x_post,
-            submit_downloader_probe,
+            save_post_media,
             download_post_selection,
-            save_post_text
+            save_post_text,
+            window_control
         ])
         .setup(|app| {
-            if let Err(error) = tray::setup_tray(app.handle()) {
-                eprintln!("[X-Now] Tray setup failed: {error}");
-            }
-
-            // Launch hidden to tray when started by the OS autostart feature.
+            // Before the tray: its checkmarks show the saved settings.
             if let Ok(data_dir) = app.path().app_data_dir() {
                 settings::init(&data_dir);
                 #[cfg(windows)]
                 audio::init(&data_dir);
             }
+            if let Err(error) = tray::setup_tray(app.handle()) {
+                eprintln!("[X-Now] Tray setup failed: {error}");
+            }
+
+            // Launch hidden to tray when started by the OS autostart feature.
             let start_minimized = std::env::args().any(|arg| arg == "--minimized");
 
             if let Err(error) = launch_x_internal(app.handle(), start_minimized) {
@@ -2356,9 +2354,14 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                // With "Hide to tray on close" off, the close goes through and
-                // the app quits with its last window.
-                if window.label() == X_WINDOW_LABEL && settings::read(|s| s.close_to_tray) {
+                if window.label() != X_WINDOW_LABEL {
+                    return;
+                }
+                if !settings::read(|s| s.close_to_tray) {
+                    // Quit outright: an open Downloader would otherwise keep a
+                    // windowless app running.
+                    window.app_handle().exit(0);
+                } else {
                     // Minimal, deterministic close-to-tray: prevent the close
                     // FIRST, pause via a plain eval (no callbacks/threads/COM —
                     // those were observed to race with the OS close processing
@@ -2391,10 +2394,13 @@ pub fn run() {
                     wake_watchdog();
                 }
             }
-            tauri::WindowEvent::Focused(_) => {
+            tauri::WindowEvent::Focused(focused) => {
                 // Restore/focus transitions are what the resume path reacts to;
                 // waking here removes any perceptible resume delay.
                 if window.label() == X_WINDOW_LABEL {
+                    if !focused {
+                        tray::note_focus_lost();
+                    }
                     wake_watchdog();
                 }
             }
@@ -2468,6 +2474,83 @@ mod tests {
             classify_new_window(&url("https://x.com/home")),
             NewWindow::Allow
         );
+    }
+
+    #[test]
+    fn auth_pages_are_told_apart_from_the_app() {
+        for path in [
+            "/",
+            "/login",
+            "/logout",
+            "/i/flow/login",
+            "/i/flow/signup",
+            "/i/jf/onboarding/web",
+            "/account/add",
+        ] {
+            assert!(
+                is_auth_page(&url(&format!("https://x.com{path}"))),
+                "{path}"
+            );
+        }
+        for path in ["/home", "/i/bookmarks", "/loginfan"] {
+            assert!(
+                !is_auth_page(&url(&format!("https://x.com{path}"))),
+                "{path}"
+            );
+        }
+        assert!(!is_auth_page(&url("https://example.com/login")));
+    }
+
+    #[test]
+    fn first_launch_starts_on_the_system_colour_then_on_the_saved_one() {
+        assert_eq!(launch_background(None, false), Color(255, 255, 255, 255));
+        assert_eq!(launch_background(None, true), Color(0, 0, 0, 255));
+        assert_eq!(
+            launch_background(Some([21, 32, 43]), false),
+            Color(21, 32, 43, 255)
+        );
+    }
+
+    #[test]
+    fn page_colours_map_to_the_three_x_themes() {
+        assert_eq!(theme_name([0, 0, 0]), "black");
+        assert_eq!(theme_name([21, 32, 43]), "dim");
+        assert_eq!(theme_name([255, 255, 255]), "light");
+    }
+
+    #[test]
+    fn window_never_exceeds_a_small_work_area() {
+        // 1920x1080 at 175 percent, with a 48px taskbar.
+        let frame =
+            compute_centered_work_area_frame((0, 0), (1920, 1032), (0, 0), 1.75, (1300.0, 850.0));
+        assert!(frame.width * 1.75 <= 1920.0 && frame.height * 1.75 <= 1032.0);
+        assert!(frame.x >= 0 && frame.y >= 0);
+        // Plenty of room: the default size, centred.
+        let frame =
+            compute_centered_work_area_frame((100, 0), (2560, 1400), (0, 0), 1.0, (1300.0, 850.0));
+        assert_eq!(
+            frame,
+            WorkAreaFrame {
+                width: 1300.0,
+                height: 850.0,
+                x: 730,
+                y: 275
+            }
+        );
+    }
+
+    #[test]
+    fn window_controls_accept_only_known_actions() {
+        for action in [
+            "minimize",
+            "toggle_maximize",
+            "is_maximized",
+            "close",
+            "drag",
+        ] {
+            assert!(WindowAction::parse(action).is_some(), "{action}");
+        }
+        assert!(WindowAction::parse("destroy").is_none());
     }
 
     #[test]

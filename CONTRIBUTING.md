@@ -73,9 +73,11 @@ Before making changes, please familiarize yourself with the high-level project s
 X-Now/
 ├── frontend/
 │   ├── x-tools.js          # In-page helper script embedded into the binary via include_str!
-│   ├── x-settings.js       # Settings sheet and the in-page Light/Dark switch
+│   ├── x-frame.js          # Minimize, Maximize, Close and the drag area of the borderless window
+│   ├── x-settings.js       # Settings and About, and the in-page Light/Dark switch
 │   ├── x-rail.js           # X-Now and Refresh buttons beside the logo
-│   └── x-about.js          # About card
+│   ├── x-probe.js          # Runs in the hidden window that reads a pasted link
+│   ├── downloader.html/.js # The Downloader window
 │                           # (media saving, video mount guard, theme reporter, pause/resume)
 ├── src-tauri/
 │   ├── src/
@@ -93,8 +95,8 @@ X-Now/
 ├── icons/                  # Source of truth master icons (ICO, PNG, ICNS, tray, menu)
 ├── dist/                   # Release builds: standalone exes, checksums.txt, installers/ (git-ignored)
 ├── scripts/
-│   ├── verify-xnow-helpers.js        # jsdom contract harness (94 assertions)
-│   ├── verify-xnow-ui.js             # jsdom UI harness (80 assertions)
+│   ├── verify-xnow-helpers.js        # jsdom contract harness (104 assertions)
+│   ├── verify-xnow-ui.js             # jsdom UI harness (98 assertions)
 │   ├── verify-xnow-settings-live.js  # live Settings and media suite over CDP (172 checks, Windows)
 │   ├── xnow-flash-smoke-test.js      # Playwright/CDP scroll-flash measurement
 │   ├── xnow-screencast-flash-test.js # Per-frame CDP screencast analysis
@@ -160,14 +162,14 @@ cargo build --release
 
 Every Pull Request must pass our complete verification chain before merging:
 
-1. **Rust Unit Tests (41 Tests)**
+1. **Rust Unit Tests (72 Tests)**
    ```bash
    cd src-tauri && cargo test --lib
    ```
    Covers launch configuration parsing, CSS color parsing, argument precedence, feature toggles, Settings validation, and the audio-session mute decisions.
-2. **JavaScript and UI Harnesses (94 + 80 Assertions) and Live Settings Suite (172 Checks)**
+2. **JavaScript and UI Harnesses (104 + 98 + 52 Assertions) and Live Settings Suite**
    ```bash
-   npm run test:all            # Rust tests, contract harness (94), UI harness (80)
+   npm run test:all            # Rust tests, contract harness (104), UI harness (98), Downloader (52)
    npm run test:live           # Windows only: drives the built exe; closes X-Now and restores settings.json
    ```
    Validates page-side contracts: pause/resume idempotency, media candidate resolution, video mount guard behaviors, theme reporting strings, and the Settings sheet.

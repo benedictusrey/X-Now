@@ -4,6 +4,39 @@ All notable changes to **X-Now** are documented here. The format follows [Keep a
 
 ---
 
+## [2.7.0] — 2026-12-25
+
+Download guide: [`docs/releases/X-Now_v2.7.0.md`](docs/releases/X-Now_v2.7.0.md)
+
+### 🚀 Added
+- **X-Now title bar:** X fills the whole window. Minimize, Maximize and Close sit in the top right corner, the empty top edge moves the window, and a double click on it maximizes. Settings can bring the Windows title bar back. If a page cannot draw the buttons, for example without a network, the system title bar returns by itself.
+- **New X-Now Downloader:** one link field, a large preview with a filmstrip, and every quality in view with its dimensions and approximate size. Downloads show real progress, and a failure says why and offers *Try again*.
+- **Any post you can see:** the Downloader reads the post through X's own page, with your session. Links work in every common form, also inside other text, without `https://`, or as a bare number. Quoted posts, 4K video and posts without media are handled.
+- **New Settings and About:** one centred window with seven sections, live values in the list, and a 24-hour ruler for Quiet hours.
+- **Calmer start and sign-in:** the window opens in your last theme's colour once X has drawn, X-Now's buttons stay off the login page, and X's "Get the app" prompts and app-launch links are blocked.
+
+### ⚡ Changed
+- Reading a post, choosing its files and naming them now happens in Rust (`downloader.rs`) only. The page scripts lost their own copies of that logic.
+- About is a section of Settings. `frontend/x-about.js` is gone.
+- `save_post_media` replaces `submit_downloader_probe`, so *Save video* in the page uses the same engine as the Downloader. `window_control` is new.
+- The unused `capabilities/default.json` is gone.
+
+### 🔧 Fixed
+- Pasted links failed for every kind of post, because the public addresses X-Now used no longer answer.
+- After a failed or cleared inspection, the previous post could still be downloaded by mistake.
+- Long videos were stopped after 5 minutes and replaced by a lower quality without a word. A download now stops only when it stalls, and the Downloader says so when it saves another quality.
+- "Original PNG" of a JPG photo does not exist on X. The list now offers only files that do.
+- The file name preview could show today's date instead of the post's.
+- The feed buttons were pinned over X's login, error and photo pages, and jumped when the sidebar appeared.
+- The sign-in window could close too early, reload the page during sign-in, or open on another monitor.
+- Tray check marks showed factory defaults after every launch, and a tray click could not hide the window.
+- With *Hide to tray on close* off, closing X-Now did not quit while the Downloader was open.
+- Starting at sign-in never paused or slept the hidden page.
+- A damaged `settings.json` was reset without a trace.
+- Restoring the window undid a mute set in the Windows Volume Mixer.
+
+---
+
 ## [2.6.0] — 2026-11-25
 
 Download guide: [`docs/releases/X-Now_v2.6.0.md`](docs/releases/X-Now_v2.6.0.md)

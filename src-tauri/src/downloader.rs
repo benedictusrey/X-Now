@@ -3,17 +3,12 @@
 // Licensed under the MIT License.
 
 use std::{
-    collections::{HashMap, HashSet},
     env,
     ffi::OsStr,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -22,7 +17,6 @@ use std::os::windows::process::CommandExt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::oneshot;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -93,9 +87,10 @@ pub struct VideoFormat {
     pub height: u32,
     pub bandwidth: u64,
     pub ext: String,
-    pub requires_mux: bool,
+    /// Expected file size, from X's bitrate and duration.
+    #[serde(default)]
+    pub approx_bytes: Option<u64>,
     pub video_url: String,
-    pub audio_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -105,6 +100,9 @@ pub struct MediaItemSpec {
     pub kind: String,
     pub thumbnail_url: Option<String>,
     pub formats: Vec<VideoFormat>,
+    /// Why `formats` is empty, in words for the user.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,9 +116,27 @@ pub struct InspectedPost {
     pub text: String,
     pub ffmpeg_available: bool,
     pub items: Vec<MediaItemSpec>,
+    /// The item the user pointed at: `/photo/2` in the link, or a right-clicked picture.
+    #[serde(default)]
+    pub selected_item: usize,
+    /// Base name of every file saved from this post.
+    #[serde(default)]
+    pub file_stem: String,
+    /// Something the user should know, such as "no media in this post".
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// What X's answer says about one post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Found(InspectedPost),
+    NoMedia(InspectedPost),
+    /// X refuses to show the post; the text says why.
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadOutcome {
     pub saved_paths: Vec<String>,
@@ -136,98 +152,15 @@ pub struct PendingDownloadOpen {
     pub url: String,
     pub payload_json: Option<String>,
     #[serde(default)]
-    pub item_index: Option<usize>,
-    #[serde(default)]
     pub item_hint: Option<String>,
     #[serde(default)]
     pub theme: Option<String>,
-}
-
-#[derive(Default)]
-pub struct DownloaderProbeState {
-    pub pending_open: Mutex<Option<PendingDownloadOpen>>,
-    pub pending_probes: Mutex<HashMap<String, oneshot::Sender<String>>>,
-}
-
-impl DownloaderProbeState {
-    pub fn set_pending_open(&self, open: Option<PendingDownloadOpen>) {
-        let mut slot = self.pending_open.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = open;
-    }
-
-    pub fn take_pending_open(&self) -> Option<PendingDownloadOpen> {
-        self.pending_open
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    }
-
-    pub fn register_probe(&self, request_id: String, tx: oneshot::Sender<String>) {
-        let mut map = self
-            .pending_probes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.insert(request_id, tx);
-    }
-
-    pub fn resolve_probe(&self, request_id: &str, payload: String) -> bool {
-        let sender = self
-            .pending_probes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_id);
-        match sender {
-            Some(tx) => tx.send(payload).is_ok(),
-            None => false,
-        }
-    }
-
-    pub fn cancel_probe(&self, request_id: &str) {
-        self.pending_probes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_id);
-    }
 }
 
 pub fn is_safe_http_url(url: &str) -> bool {
     let trimmed = url.trim();
     (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
         && !trimmed.contains(['\r', '\n', '\0'])
-}
-
-pub fn is_x_app_host(url: &str) -> bool {
-    tauri::Url::parse(url.trim())
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(|h| h.to_ascii_lowercase()))
-        .is_some_and(|host| {
-            host == "x.com"
-                || host.ends_with(".x.com")
-                || host == "twitter.com"
-                || host.ends_with(".twitter.com")
-        })
-}
-
-pub fn is_x_share_url(url: &str) -> bool {
-    tauri::Url::parse(url.trim())
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(|h| h.to_ascii_lowercase()))
-        .is_some_and(|host| {
-            matches!(
-                host.as_str(),
-                "x.com"
-                    | "twitter.com"
-                    | "fxtwitter.com"
-                    | "vxtwitter.com"
-                    | "fixupx.com"
-                    | "fixvx.com"
-            ) || host.ends_with(".x.com")
-                || host.ends_with(".twitter.com")
-                || host.ends_with(".fxtwitter.com")
-                || host.ends_with(".vxtwitter.com")
-                || host.ends_with(".fixupx.com")
-                || host.ends_with(".fixvx.com")
-        })
 }
 
 pub fn is_x_media_url(url: &str) -> bool {
@@ -250,28 +183,8 @@ pub fn is_x_media_url(url: &str) -> bool {
         || host.ends_with(".twitter.com")
 }
 
-pub fn unescape_url(raw: &str) -> String {
-    raw.trim()
-        .replace("\\u0026", "&")
-        .replace("\\u003A", ":")
-        .replace("\\u003a", ":")
-        .replace("\\u002F", "/")
-        .replace("\\u002f", "/")
-        .replace("\\u003F", "?")
-        .replace("\\u003f", "?")
-        .replace("\\u003D", "=")
-        .replace("\\u003d", "=")
-        .replace("\\/", "/")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-}
-
 fn sanitize_media_url(raw: &str) -> Option<String> {
-    let cleaned = unescape_url(raw);
+    let cleaned = raw.trim().replace("&amp;", "&");
     if !is_safe_http_url(&cleaned) || !is_x_media_url(&cleaned) {
         return None;
     }
@@ -281,82 +194,102 @@ fn sanitize_media_url(raw: &str) -> Option<String> {
     Some(cleaned)
 }
 
-pub fn tweet_id_from_url(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.chars().all(|c| c.is_ascii_digit()) && (5..=24).contains(&trimmed.len()) {
-        return Some(trimmed.to_string());
-    }
-    if (trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("http"))
-        && !is_x_share_url(trimmed)
-    {
-        return None;
-    }
-    if let Some(pos) = trimmed.find("/status/") {
-        let rest = &trimmed[pos + "/status/".len()..];
-        let id = rest.split(['/', '?', '#', '&']).next().unwrap_or("").trim();
-        if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
-            return Some(id.to_string());
-        }
-    }
-    None
+/// A pasted X link, taken apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostLink {
+    pub id: String,
+    pub username: Option<String>,
+    /// Zero-based item from `/photo/2` or `/video/1`.
+    pub item: Option<usize>,
 }
 
-pub fn username_from_url(input: &str) -> Option<String> {
-    let parsed = tauri::Url::parse(input.trim()).ok()?;
-    let mut segs = parsed.path_segments()?;
-    let first = segs.next()?.trim();
-    let second = segs.next()?.trim();
-    if second == "status" && !first.is_empty() && first != "i" {
-        Some(first.to_string())
-    } else {
-        None
-    }
+/// X itself, and the sites that mirror its links under the same paths.
+fn is_post_host(host: &str) -> bool {
+    [
+        "x.com",
+        "twitter.com",
+        "fxtwitter.com",
+        "vxtwitter.com",
+        "fixupx.com",
+        "fixvx.com",
+        "nitter.net",
+        "xcancel.com",
+    ]
+    .iter()
+    .any(|known| host == *known || host.ends_with(&format!(".{known}")))
 }
 
-/// Twitter embed syndication token: `((id / 1e15) * PI)` formatted in base-36
-/// with `0` and `.` stripped.
-pub fn syndication_token(tweet_id: &str) -> String {
-    let Ok(id) = tweet_id.trim().parse::<f64>() else {
-        return "0".to_string();
-    };
-    if !id.is_finite() || id <= 0.0 {
-        return "0".to_string();
+/// Finds an X post in whatever was pasted: a full link, a link without
+/// `https://`, a link inside a sentence, or a bare post number.
+pub fn parse_post_link(input: &str) -> Option<PostLink> {
+    let is_id = |text: &str| (1..=24).contains(&text.len());
+    let whole = input.trim();
+    if whole.len() >= 5 && is_id(whole) && whole.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(PostLink {
+            id: whole.to_string(),
+            username: None,
+            item: None,
+        });
     }
-    let val = (id / 1e15) * std::f64::consts::PI;
-    // Format fractional base-36 up to 12 digits, matching JS `(num).toString(36).replace(/(0+|\.)/g, '')`.
-    let int_part = val.trunc() as u64;
-    let mut frac = val.fract();
-    let mut out = String::with_capacity(16);
-    if int_part > 0 {
-        let mut n = int_part;
-        let mut digits = Vec::new();
-        while n > 0 {
-            let d = (n % 36) as u8;
-            if d != 0 {
-                digits.push(if d < 10 { b'0' + d } else { b'a' + (d - 10) });
-            }
-            n /= 36;
+    whole.split_whitespace().find_map(|word| {
+        let word = word.trim_matches(|c: char| "<>()[]{}\"'“”".contains(c));
+        let bare = word.split_once("://").map_or(word, |(_, rest)| rest);
+        let path = bare.split(['?', '#']).next()?;
+        let mut parts = path.split('/').filter(|part| !part.is_empty());
+        if !is_post_host(&parts.next()?.to_ascii_lowercase()) {
+            return None;
         }
-        for &b in digits.iter().rev() {
-            out.push(b as char);
-        }
-    }
-    for _ in 0..12 {
-        frac *= 36.0;
-        let d = frac.trunc() as u8;
-        frac -= d as f64;
-        if d > 0 && d < 36 {
-            out.push((if d < 10 { b'0' + d } else { b'a' + (d - 10) }) as char);
-        }
-    }
-    if out.is_empty() {
-        "0".to_string()
-    } else {
-        out
-    }
+        let parts: Vec<&str> = parts.collect();
+        let at = parts
+            .iter()
+            .position(|part| matches!(*part, "status" | "statuses" | "article"))?;
+        // Stops at the first non-digit, so a full stop after the link is ignored.
+        let id: String = parts
+            .get(at + 1)?
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        is_id(&id).then(|| PostLink {
+            id,
+            username: (at == 1 && parts[0] != "i").then(|| parts[0].to_string()),
+            item: parts
+                .get(at + 2)
+                .filter(|part| matches!(**part, "photo" | "video"))
+                .and_then(|_| parts.get(at + 3)?.parse::<usize>().ok()?.checked_sub(1)),
+        })
+    })
+}
+
+/// The part of an X media address that stays the same across sizes, so a
+/// thumbnail on the page can be matched to its item.
+pub fn media_key(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next()?;
+    let mut parts = path.split('/');
+    parts.find(|part| {
+        matches!(
+            *part,
+            "media"
+                | "ext_tw_video"
+                | "ext_tw_video_thumb"
+                | "amplify_video"
+                | "amplify_video_thumb"
+                | "tweet_video"
+                | "tweet_video_thumb"
+        )
+    })?;
+    let key = parts.next()?.split(['.', ':']).next()?;
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+/// The item whose picture or video `hint` shows.
+pub fn item_for_hint(items: &[MediaItemSpec], hint: &str) -> Option<usize> {
+    let key = media_key(hint)?;
+    items.iter().position(|item| {
+        item.thumbnail_url
+            .iter()
+            .chain(item.formats.iter().map(|format| &format.video_url))
+            .any(|url| media_key(url).as_deref() == Some(key.as_str()))
+    })
 }
 
 fn parse_dimensions_from_url(url: &str) -> (u32, u32) {
@@ -372,22 +305,6 @@ fn parse_dimensions_from_url(url: &str) -> (u32, u32) {
     (0, 0)
 }
 
-fn format_resolution_label(width: u32, height: u32, bitrate: u64, suffix: &str) -> String {
-    let kbps = if bitrate >= 1000 {
-        format!(" · {} kbps", bitrate / 1000)
-    } else {
-        String::new()
-    };
-    let short_side = width.min(height);
-    if short_side > 0 {
-        format!("{short_side}p MP4{kbps}{suffix}")
-    } else if width > 0 && height > 0 {
-        format!("{width}x{height} MP4{kbps}{suffix}")
-    } else {
-        format!("MP4{kbps}{suffix}")
-    }
-}
-
 fn push_unique_format(list: &mut Vec<VideoFormat>, candidate: VideoFormat) {
     let dup = list
         .iter()
@@ -397,821 +314,520 @@ fn push_unique_format(list: &mut Vec<VideoFormat>, candidate: VideoFormat) {
     }
 }
 
-fn build_twimg_image_variants(raw_url: &str, orig_w: u32, orig_h: u32) -> Vec<VideoFormat> {
+/// Sizes X serves for one picture. It keeps the original only in the format it
+/// was posted in (`name=orig` in another format answers 404), but converts at up
+/// to 4096 pixels.
+fn image_formats(raw_url: &str, width: u32, height: u32) -> Vec<VideoFormat> {
     let Some(clean) = sanitize_media_url(raw_url) else {
         return Vec::new();
     };
-    let mut formats = Vec::new();
-    if let Ok(parsed) = tauri::Url::parse(&clean) {
-        if parsed.host_str().is_some_and(|h| h.ends_with("twimg.com"))
-            && parsed.path().contains("/media/")
-        {
-            let ext_from_path = Path::new(parsed.path())
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .filter(|s| matches!(s.as_str(), "jpg" | "jpeg" | "png" | "webp"));
-            let source_format = parsed
-                .query_pairs()
-                .find(|(k, _)| k == "format")
-                .map(|(_, v)| v.into_owned().to_ascii_lowercase())
-                .or(ext_from_path)
-                .unwrap_or_else(|| "jpg".to_string());
-            let path_str = parsed.path();
-            let clean_path = ["jpg", "jpeg", "png", "webp"]
-                .iter()
-                .find_map(|ext| {
-                    let dot_len = ext.len() + 1;
-                    (path_str.len() > dot_len
-                        && path_str.as_bytes()[path_str.len() - dot_len] == b'.'
-                        && path_str[path_str.len() - ext.len()..].eq_ignore_ascii_case(ext))
-                    .then(|| &path_str[..path_str.len() - dot_len])
-                })
-                .unwrap_or(path_str);
-            let base = format!(
-                "{}://{}{clean_path}",
-                parsed.scheme(),
-                parsed.host_str().unwrap_or("")
-            );
-            let dims = if orig_w > 0 && orig_h > 0 {
-                format!("{orig_w}x{orig_h} ")
-            } else {
-                String::new()
-            };
-
-            // Offer both .jpg and .png at full authentic resolution (orig first), omitting WebP
-            // so downloaded images stay compatible across viewers while preserving source quality.
-            let specs: Vec<(&str, &str, String, u32, u32, u64)> = if source_format == "png" {
-                vec![
-                    (
-                        "png",
-                        "orig",
-                        format!("{dims}Original PNG (Authentic Lossless)"),
-                        orig_w,
-                        orig_h,
-                        4_500_000,
-                    ),
-                    (
-                        "jpg",
-                        "orig",
-                        format!("{dims}Original JPG (Authentic)"),
-                        orig_w,
-                        orig_h,
-                        4_000_000,
-                    ),
-                    (
-                        "png",
-                        "large",
-                        "Large PNG (Lossless)".to_string(),
-                        0,
-                        0,
-                        2_200_000,
-                    ),
-                    ("jpg", "large", "Large JPG".to_string(), 0, 0, 2_000_000),
-                ]
-            } else {
-                vec![
-                    (
-                        "jpg",
-                        "orig",
-                        format!("{dims}Original JPG (Authentic)"),
-                        orig_w,
-                        orig_h,
-                        4_500_000,
-                    ),
-                    (
-                        "png",
-                        "orig",
-                        format!("{dims}Original PNG (Lossless)"),
-                        orig_w,
-                        orig_h,
-                        4_000_000,
-                    ),
-                    ("jpg", "large", "Large JPG".to_string(), 0, 0, 2_000_000),
-                    (
-                        "png",
-                        "large",
-                        "Large PNG (Lossless)".to_string(),
-                        0,
-                        0,
-                        1_800_000,
-                    ),
-                ]
-            };
-
-            for (idx, (fmt, size_name, label, w, h, bw)) in specs.into_iter().enumerate() {
-                let url = format!("{base}?format={fmt}&name={size_name}");
-                push_unique_format(
-                    &mut formats,
-                    VideoFormat {
-                        id: format!("img-{fmt}-{size_name}-{idx}"),
-                        label,
-                        width: w,
-                        height: h,
-                        bandwidth: bw,
-                        ext: fmt.to_string(),
-                        requires_mux: false,
-                        video_url: url,
-                        audio_url: None,
-                    },
-                );
-            }
-            return formats;
-        }
+    let format = |id: &str, label: &str, ext: &str, (width, height), url: String| VideoFormat {
+        id: id.to_string(),
+        label: label.to_string(),
+        width,
+        height,
+        bandwidth: 0,
+        ext: ext.to_string(),
+        approx_bytes: None,
+        video_url: url,
+    };
+    let path = clean.split('?').next().unwrap_or(&clean);
+    let query_format = clean
+        .split(['?', '&'])
+        .find_map(|part| part.strip_prefix("format="));
+    let (base, path_ext) = match path.rsplit_once('.') {
+        Some((base, ext)) if matches!(ext, "jpg" | "jpeg" | "png" | "webp") => (base, Some(ext)),
+        _ => (path, None),
+    };
+    let source = match query_format.or(path_ext) {
+        Some("png") => "png",
+        _ => "jpg",
+    };
+    let size = (width, height);
+    if !path.contains("/media/") {
+        return vec![format(
+            "img-direct",
+            "Original",
+            source,
+            size,
+            clean.clone(),
+        )];
     }
-    push_unique_format(
-        &mut formats,
-        VideoFormat {
-            id: "img-direct".to_string(),
-            label: if orig_w > 0 && orig_h > 0 {
-                format!("{orig_w}x{orig_h} Image")
-            } else {
-                "Original Image".to_string()
-            },
-            width: orig_w,
-            height: orig_h,
-            bandwidth: (orig_w as u64) * (orig_h as u64),
-            ext: "jpg".to_string(),
-            requires_mux: false,
-            video_url: clean,
-            audio_url: None,
-        },
-    );
+    let at = |ext: &str, name: &str| format!("{base}?format={ext}&name={name}");
+    // X shrinks to the named limit and never enlarges.
+    let within = |limit: f64| {
+        let shrink = (limit / f64::from(width.max(height).max(1))).min(1.0);
+        let scaled = |side: u32| (f64::from(side) * shrink).round() as u32;
+        (scaled(width), scaled(height))
+    };
+    let full = within(4096.0);
+    let large = |ext: &str| {
+        format(
+            &format!("img-{ext}-large"),
+            &format!("Large {}", ext.to_ascii_uppercase()),
+            ext,
+            within(2048.0),
+            at(ext, "large"),
+        )
+    };
+    let mut formats = Vec::new();
+    if source == "png" {
+        formats.push(format(
+            "img-png-orig",
+            "Original PNG",
+            "png",
+            size,
+            at("png", "orig"),
+        ));
+        formats.push(format(
+            "img-jpg-full",
+            "Full-size JPG",
+            "jpg",
+            full,
+            at("jpg", "4096x4096"),
+        ));
+    } else {
+        formats.push(format(
+            "img-jpg-orig",
+            "Original JPG",
+            "jpg",
+            size,
+            at("jpg", "orig"),
+        ));
+        formats.push(format(
+            "img-png-full",
+            "Full-size PNG",
+            "png",
+            full,
+            at("png", "4096x4096"),
+        ));
+    }
+    formats.push(large("jpg"));
+    formats.push(large("png"));
     formats
 }
 
+/// One entry of X's media list, in the old or the new shape.
 fn parse_media_entry(entry: &Value, index: usize, has_ffmpeg: bool) -> Option<MediaItemSpec> {
-    let media_type = entry
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let thumb = entry
-        .get("media_url_https")
-        .or_else(|| entry.get("media_url"))
-        .and_then(|v| v.as_str())
-        .and_then(sanitize_media_url);
-    let orig_w = entry
-        .get("original_info")
-        .and_then(|o| o.get("width"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let orig_h = entry
-        .get("original_info")
-        .and_then(|o| o.get("height"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-
-    if media_type == "video" || media_type == "animated_gif" || entry.get("video_info").is_some() {
-        let mut mp4_formats = Vec::new();
-        let mut hls_urls = Vec::new();
-        if let Some(variants) = entry
-            .get("video_info")
-            .and_then(|vi| vi.get("variants"))
-            .and_then(|v| v.as_array())
-        {
-            for (v_idx, var) in variants.iter().enumerate() {
-                let Some(raw_url) = var.get("url").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(url) = sanitize_media_url(raw_url) else {
-                    continue;
-                };
-                let content_type = var
-                    .get("content_type")
-                    .or_else(|| var.get("type"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let bitrate = var.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(0);
-                if content_type.contains("mpegurl") || url.contains(".m3u8") {
-                    hls_urls.push(url);
-                    continue;
-                }
-                if !content_type.is_empty()
-                    && !content_type.contains("mp4")
-                    && !url.contains(".mp4")
-                {
-                    continue;
-                }
-                let (mut w, mut h) = parse_dimensions_from_url(&url);
-                if w == 0 || h == 0 {
-                    w = orig_w;
-                    h = orig_h;
-                }
-                let label = if media_type == "animated_gif" {
-                    "MP4 Loop (H.264, Best Quality)".to_string()
-                } else {
-                    format_resolution_label(w, h, bitrate, "")
-                };
-                push_unique_format(
-                    &mut mp4_formats,
-                    VideoFormat {
-                        id: format!("mp4-{v_idx}"),
-                        label,
-                        width: w,
-                        height: h,
-                        bandwidth: if bitrate > 0 {
-                            bitrate
-                        } else {
-                            (w as u64) * (h as u64)
-                        },
-                        ext: "mp4".to_string(),
-                        requires_mux: false,
-                        video_url: url,
-                        audio_url: None,
-                    },
-                );
-            }
-        }
-        mp4_formats.sort_by(|a, b| {
-            let area_a = (a.width as u64) * (a.height as u64);
-            let area_b = (b.width as u64) * (b.height as u64);
-            area_b
-                .cmp(&area_a)
-                .then_with(|| b.bandwidth.cmp(&a.bandwidth))
-        });
-        if media_type != "animated_gif" {
-            if let Some(top) = mp4_formats.first_mut() {
-                if !top.label.contains("Original") {
-                    top.label.push_str(" (Original)");
-                }
-            }
-        }
-
-        if media_type == "animated_gif" && has_ffmpeg {
-            if let Some(best_mp4) = mp4_formats.first().cloned() {
-                mp4_formats.insert(
-                    0,
-                    VideoFormat {
-                        id: "gif-convert".to_string(),
-                        label: "Animated GIF (.gif, Authentic Quality)".to_string(),
-                        width: best_mp4.width,
-                        height: best_mp4.height,
-                        bandwidth: best_mp4.bandwidth,
-                        ext: "gif".to_string(),
-                        requires_mux: true,
-                        video_url: best_mp4.video_url,
-                        audio_url: None,
-                    },
-                );
-            }
-        }
-
-        if mp4_formats.is_empty() && has_ffmpeg {
-            for (h_idx, hls) in hls_urls.into_iter().enumerate() {
-                push_unique_format(
-                    &mut mp4_formats,
-                    VideoFormat {
-                        id: format!("hls-{h_idx}"),
-                        label: "HLS Stream -> MP4 (FFmpeg)".to_string(),
-                        width: orig_w,
-                        height: orig_h,
-                        bandwidth: 1,
-                        ext: "mp4".to_string(),
-                        requires_mux: true,
-                        video_url: hls,
-                        audio_url: None,
-                    },
-                );
-            }
-        }
-
-        if !mp4_formats.is_empty() {
-            return Some(MediaItemSpec {
-                index,
-                kind: if media_type == "animated_gif" {
-                    "gif".to_string()
-                } else {
-                    "video".to_string()
-                },
-                thumbnail_url: thumb,
-                formats: mp4_formats,
-            });
-        }
-    }
-
-    if let Some(ref img_url) = thumb {
-        let formats = build_twimg_image_variants(img_url, orig_w, orig_h);
-        if !formats.is_empty() {
-            return Some(MediaItemSpec {
-                index,
-                kind: "image".to_string(),
-                thumbnail_url: Some(img_url.clone()),
-                formats,
-            });
-        }
-    }
-    None
-}
-
-fn parse_xnow_seed(
-    root: &Value,
-    tweet_hint: Option<&str>,
-    has_ffmpeg: bool,
-) -> Option<InspectedPost> {
-    if !root
-        .get("xnowSeed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let tweet_id = root
-        .get("tweetId")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or(tweet_hint)
-        .unwrap_or("")
-        .to_string();
-    let username = root
-        .get("username")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let text = root
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let created_at = root
-        .get("createdAt")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let post_url = root
-        .get("postUrl")
-        .and_then(|v| v.as_str())
-        .filter(|s| is_safe_http_url(s))
-        .map(str::to_string)
-        .unwrap_or_else(|| canonical_post_url(&username, &tweet_id));
-
-    let mut items = Vec::new();
-    if let Some(arr) = root.get("items").and_then(|v| v.as_array()) {
-        for (idx, item) in arr.iter().enumerate() {
-            let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("image");
-            let thumb = item
-                .get("thumbnailUrl")
-                .and_then(|v| v.as_str())
-                .and_then(sanitize_media_url);
-            let urls: Vec<String> = item
-                .get("urls")
-                .and_then(|v| v.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|u| u.as_str())
-                        .filter_map(sanitize_media_url)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let is_tweet_video_gif =
-                kind == "video" && urls.iter().any(|u| u.contains("/tweet_video/"));
-            let resolved_kind = if is_tweet_video_gif {
-                "gif"
-            } else if kind == "video" {
-                "video"
-            } else {
-                "image"
-            };
-            let mut formats = Vec::new();
-            if resolved_kind == "video" || resolved_kind == "gif" {
-                for (f_idx, url) in urls.into_iter().enumerate() {
-                    if url.contains(".m3u8") && !has_ffmpeg {
-                        continue;
-                    }
-                    let (w, h) = parse_dimensions_from_url(&url);
-                    push_unique_format(
-                        &mut formats,
-                        VideoFormat {
-                            id: format!("seed-vid-{f_idx}"),
-                            label: if resolved_kind == "gif" {
-                                "MP4 Loop (H.264, Best Quality)".to_string()
-                            } else if url.contains(".m3u8") {
-                                "HLS Stream -> MP4 (FFmpeg)".to_string()
-                            } else {
-                                format_resolution_label(w, h, 0, "")
-                            },
-                            width: w,
-                            height: h,
-                            bandwidth: (w as u64) * (h as u64),
-                            ext: "mp4".to_string(),
-                            requires_mux: url.contains(".m3u8"),
-                            video_url: url,
-                            audio_url: None,
-                        },
-                    );
-                }
-                formats.sort_by(|a, b| {
-                    let area_a = (a.width as u64) * (a.height as u64);
-                    let area_b = (b.width as u64) * (b.height as u64);
-                    area_b
-                        .cmp(&area_a)
-                        .then_with(|| b.bandwidth.cmp(&a.bandwidth))
-                });
-                if resolved_kind == "gif" && has_ffmpeg {
-                    if let Some(best_mp4) = formats.first().cloned() {
-                        formats.insert(
-                            0,
-                            VideoFormat {
-                                id: "gif-convert".to_string(),
-                                label: "Animated GIF (.gif, Authentic Quality)".to_string(),
-                                width: best_mp4.width,
-                                height: best_mp4.height,
-                                bandwidth: best_mp4.bandwidth,
-                                ext: "gif".to_string(),
-                                requires_mux: true,
-                                video_url: best_mp4.video_url,
-                                audio_url: None,
-                            },
-                        );
-                    }
-                }
-            } else if let Some(first) = urls.first() {
-                formats = build_twimg_image_variants(first, 0, 0);
-            }
-            if !formats.is_empty() {
-                items.push(MediaItemSpec {
-                    index: idx,
-                    kind: resolved_kind.to_string(),
-                    thumbnail_url: thumb.or_else(|| {
-                        (resolved_kind == "image").then(|| formats[0].video_url.clone())
-                    }),
-                    formats,
-                });
-            }
-        }
-    }
-
-    if items.is_empty() {
-        return None;
-    }
-
-    Some(InspectedPost {
-        tweet_id,
-        username,
-        display_name: String::new(),
-        post_url,
-        created_at,
-        text,
-        ffmpeg_available: has_ffmpeg,
-        items,
-    })
-}
-
-fn canonical_post_url(username: &str, tweet_id: &str) -> String {
-    if !tweet_id.is_empty() {
-        if !username.is_empty() {
-            format!("https://x.com/{username}/status/{tweet_id}")
-        } else {
-            format!("https://x.com/i/status/{tweet_id}")
-        }
-    } else {
-        "https://x.com/".to_string()
-    }
-}
-
-fn node_is_x_tweet(val: &Value) -> bool {
-    let Some(obj) = val.as_object() else {
-        return false;
+    let text = |key: &str| entry.get(key).and_then(Value::as_str);
+    let side = |key: &str| {
+        entry
+            .pointer(&format!("/original_info/{key}"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32
     };
-    let legacy = obj.get("legacy").and_then(|v| v.as_object());
-    let has_id = obj.get("rest_id").and_then(|v| v.as_str()).is_some()
-        || obj.get("id_str").and_then(|v| v.as_str()).is_some()
-        || legacy
-            .and_then(|l| l.get("id_str"))
-            .and_then(|v| v.as_str())
-            .is_some();
-    if !has_id {
-        return false;
-    }
-    obj.get("mediaDetails").and_then(|v| v.as_array()).is_some()
-        || legacy
-            .and_then(|l| l.get("extended_entities"))
-            .and_then(|e| e.get("media"))
-            .and_then(|m| m.as_array())
-            .is_some()
-        || obj
-            .get("extended_entities")
-            .and_then(|e| e.get("media"))
-            .and_then(|m| m.as_array())
-            .is_some()
-        || legacy
-            .and_then(|l| l.get("entities"))
-            .and_then(|e| e.get("media"))
-            .and_then(|m| m.as_array())
-            .is_some()
-        || obj
-            .get("entities")
-            .and_then(|e| e.get("media"))
-            .and_then(|m| m.as_array())
-            .is_some()
-}
+    let (full_w, full_h) = (side("width"), side("height"));
+    let thumbnail_url = text("media_url_https")
+        .or_else(|| text("media_url"))
+        .and_then(sanitize_media_url);
+    let Some(info) = entry.get("video_info") else {
+        let url = thumbnail_url?;
+        return Some(MediaItemSpec {
+            index,
+            kind: "image".to_string(),
+            formats: image_formats(&url, full_w, full_h),
+            thumbnail_url: Some(url),
+            note: None,
+        });
+    };
 
-fn build_post_from_tweet_node(
-    node: &Value,
-    tweet_hint: Option<&str>,
-    has_ffmpeg: bool,
-) -> Option<InspectedPost> {
-    let legacy = node.get("legacy").unwrap_or(node);
-    let tweet_id = node
-        .get("rest_id")
-        .or_else(|| legacy.get("id_str"))
-        .or_else(|| node.get("id_str"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| tweet_hint.map(str::to_string))
-        .unwrap_or_default();
-
-    let media_arr = node
-        .get("mediaDetails")
-        .and_then(|v| v.as_array())
-        .or_else(|| {
-            legacy
-                .get("extended_entities")
-                .and_then(|e| e.get("media"))
-                .and_then(|m| m.as_array())
-        })
-        .or_else(|| {
-            node.get("extended_entities")
-                .and_then(|e| e.get("media"))
-                .and_then(|m| m.as_array())
-        })
-        .or_else(|| {
-            legacy
-                .get("entities")
-                .and_then(|e| e.get("media"))
-                .and_then(|m| m.as_array())
-        })
-        .or_else(|| {
-            node.get("entities")
-                .and_then(|e| e.get("media"))
-                .and_then(|m| m.as_array())
-        })?;
-
-    let mut items = Vec::new();
-    for entry in media_arr {
-        if let Some(spec) = parse_media_entry(entry, items.len(), has_ffmpeg) {
-            items.push(spec);
-        }
-    }
-    if items.is_empty() {
-        return None;
-    }
-
-    let user_result = node
-        .get("core")
-        .and_then(|c| c.get("user_results"))
-        .and_then(|r| r.get("result"));
-    let user_legacy = user_result.and_then(|u| u.get("legacy"));
-    let user_core = user_result.and_then(|u| u.get("core"));
-
-    let username = node
-        .get("user")
-        .and_then(|u| u.get("screen_name"))
-        .or_else(|| user_legacy.and_then(|u| u.get("screen_name")))
-        .or_else(|| user_core.and_then(|u| u.get("screen_name")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let display_name = node
-        .get("user")
-        .and_then(|u| u.get("name"))
-        .or_else(|| user_legacy.and_then(|u| u.get("name")))
-        .or_else(|| user_core.and_then(|u| u.get("name")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let text = node
-        .get("note_tweet")
-        .and_then(|n| n.get("note_tweet_results"))
-        .and_then(|r| r.get("result"))
-        .and_then(|r| r.get("text"))
-        .or_else(|| legacy.get("full_text"))
-        .or_else(|| node.get("text"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let created_at = legacy
-        .get("created_at")
-        .or_else(|| node.get("created_at"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let post_url = canonical_post_url(&username, &tweet_id);
-
-    Some(InspectedPost {
-        tweet_id,
-        username,
-        display_name,
-        post_url,
-        created_at,
-        text,
-        ffmpeg_available: has_ffmpeg,
-        items,
-    })
-}
-
-fn scan_value_for_tweet(
-    root: &Value,
-    tweet_hint: Option<&str>,
-    has_ffmpeg: bool,
-) -> Option<InspectedPost> {
-    if let Some(seed) = parse_xnow_seed(root, tweet_hint, has_ffmpeg) {
-        return Some(seed);
-    }
-    let mut stack = vec![(root, 0usize)];
-    let mut visited = 0usize;
-    let mut fallback: Option<InspectedPost> = None;
-
-    while let Some((val, depth)) = stack.pop() {
-        if visited >= 16_000 || depth > 24 {
+    let is_gif = text("type") == Some("animated_gif");
+    let seconds = info
+        .get("duration_millis")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as f64
+        / 1000.0;
+    let mut formats: Vec<VideoFormat> = Vec::new();
+    let mut playlist = None;
+    for (n, variant) in info
+        .get("variants")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let Some(url) = variant
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(sanitize_media_url)
+        else {
+            continue;
+        };
+        if url.contains(".m3u8") {
+            playlist = playlist.or(Some(url));
             continue;
         }
-        visited += 1;
-        if node_is_x_tweet(val) {
-            if let Some(post) = build_post_from_tweet_node(val, tweet_hint, has_ffmpeg) {
-                if tweet_hint
-                    .map(|hint| !hint.is_empty() && post.tweet_id == hint)
-                    .unwrap_or(false)
-                {
-                    return Some(post);
-                }
-                if fallback.is_none() {
-                    fallback = Some(post);
-                }
-            }
+        if !url.contains(".mp4") {
+            continue;
         }
-        match val {
-            Value::Array(arr) => {
-                for item in arr.iter().rev() {
-                    if item.is_object() || item.is_array() {
-                        stack.push((item, depth + 1));
-                    }
-                }
+        let (width, height) = match parse_dimensions_from_url(&url) {
+            (0, 0) => (full_w, full_h),
+            size => size,
+        };
+        let bandwidth = variant.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+        let short_side = width.min(height);
+        push_unique_format(
+            &mut formats,
+            VideoFormat {
+                id: format!("mp4-{n}"),
+                label: if is_gif {
+                    "MP4 loop".to_string()
+                } else if short_side > 0 {
+                    format!("{short_side}p")
+                } else {
+                    "MP4".to_string()
+                },
+                width,
+                height,
+                bandwidth,
+                ext: "mp4".to_string(),
+                approx_bytes: Some((bandwidth as f64 * seconds / 8.0) as u64).filter(|n| *n > 0),
+                video_url: url,
+            },
+        );
+    }
+    formats.sort_by_key(|f| {
+        std::cmp::Reverse((u64::from(f.width) * u64::from(f.height), f.bandwidth))
+    });
+
+    if is_gif && has_ffmpeg {
+        if let Some(best) = formats.first().cloned() {
+            formats.insert(
+                0,
+                VideoFormat {
+                    id: "gif-convert".to_string(),
+                    label: "GIF".to_string(),
+                    ext: "gif".to_string(),
+                    approx_bytes: None,
+                    ..best
+                },
+            );
+        }
+    }
+    let mut note = None;
+    if formats.is_empty() {
+        match playlist {
+            Some(url) if has_ffmpeg => formats.push(VideoFormat {
+                id: "hls".to_string(),
+                label: "Best quality".to_string(),
+                width: full_w,
+                height: full_h,
+                bandwidth: 0,
+                ext: "mp4".to_string(),
+                approx_bytes: None,
+                video_url: url,
+            }),
+            Some(_) => {
+                note = Some("X offers this video only as a stream. Install FFmpeg to save it.")
             }
-            Value::Object(map) => {
-                for child in map.values() {
-                    if child.is_object() || child.is_array() {
-                        stack.push((child, depth + 1));
-                    }
-                }
-            }
+            None => note = Some("X does not offer a file for this video."),
+        }
+    }
+    Some(MediaItemSpec {
+        index,
+        kind: if is_gif { "gif" } else { "video" }.to_string(),
+        thumbnail_url,
+        formats,
+        note: note.map(str::to_string),
+    })
+}
+
+/// The object itself, or the post inside X's "limited visibility" wrapper.
+fn unwrap_tweet(result: &Value) -> &Value {
+    result.get("tweet").unwrap_or(result)
+}
+
+fn tweet_id_of(node: &Value) -> Option<&str> {
+    ["/rest_id", "/legacy/id_str", "/id_str"]
+        .iter()
+        .find_map(|path| node.pointer(path)?.as_str())
+}
+
+/// The post with this id anywhere in X's answer. Only that post: a reply or a
+/// recommended post is never taken for the one that was asked for.
+fn find_tweet<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        let has_content = [
+            "/details",
+            "/legacy/full_text",
+            "/legacy/id_str",
+            "/media_entities2",
+            "/mediaDetails",
+            "/text",
+        ]
+        .iter()
+        .any(|path| value.pointer(path).is_some());
+        if has_content && tweet_id_of(value) == Some(id) {
+            return Some(value);
+        }
+        match value {
+            Value::Array(items) => stack.extend(items.iter().rev()),
+            Value::Object(map) => stack.extend(map.values()),
             _ => {}
         }
     }
-    fallback
-}
-
-pub fn extract_post_from_json_text(
-    raw: &str,
-    tweet_hint: Option<&str>,
-    has_ffmpeg: bool,
-) -> Option<InspectedPost> {
-    let cleaned = raw.trim();
-    if cleaned.is_empty() || cleaned.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-    if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
-        if let Some(post) = scan_value_for_tweet(&parsed, tweet_hint, has_ffmpeg) {
-            return Some(post);
-        }
-    }
     None
 }
 
-fn read_xml_attr(tag: &str, name: &str) -> Option<String> {
-    let lower_tag = tag.to_ascii_lowercase();
-    let needle = format!("{}=", name.to_ascii_lowercase());
-    let mut offset = 0;
-    while let Some(pos) = lower_tag[offset..].find(&needle) {
-        let abs = offset + pos;
-        let prev_ok = abs == 0
-            || lower_tag.as_bytes()[abs - 1].is_ascii_whitespace()
-            || lower_tag.as_bytes()[abs - 1] == b'<';
-        let after = &tag[abs + needle.len()..];
-        offset = abs + needle.len();
-        if !prev_ok {
-            continue;
-        }
-        let quote = after.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            continue;
-        }
-        let value = &after[quote.len_utf8()..];
-        if let Some(end) = value.find(quote) {
-            return Some(unescape_url(&value[..end]));
-        }
-    }
-    None
-}
-
-fn find_meta_content(html: &str, attr_name: &str, attr_value: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let target = attr_value.to_ascii_lowercase();
-    let mut pos = 0;
-    while let Some(idx) = lower[pos..].find("<meta") {
-        let abs = pos + idx;
-        let Some(gt_rel) = lower[abs..].find('>') else {
-            break;
-        };
-        let tag = &html[abs..abs + gt_rel + 1];
-        pos = abs + gt_rel + 1;
-        let matches = read_xml_attr(tag, attr_name)
-            .map(|v| v.eq_ignore_ascii_case(&target))
-            .unwrap_or(false);
-        if matches {
-            if let Some(content) = read_xml_attr(tag, "content") {
-                return Some(unescape_url(&content));
+fn collect_images(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                match child.as_str() {
+                    Some(url) if key == "original_img_url" => found.push(url.to_string()),
+                    _ => collect_images(child, found),
+                }
             }
         }
+        Value::Array(items) => items.iter().for_each(|item| collect_images(item, found)),
+        _ => {}
     }
-    None
 }
 
-pub fn extract_post_from_html(
-    html: &str,
-    tweet_hint: Option<&str>,
-    username_hint: Option<&str>,
-    has_ffmpeg: bool,
-) -> Option<InspectedPost> {
-    let video_url = find_meta_content(html, "property", "og:video:secure_url")
-        .or_else(|| find_meta_content(html, "property", "og:video:url"))
-        .or_else(|| find_meta_content(html, "property", "og:video"))
-        .or_else(|| find_meta_content(html, "name", "twitter:player:stream"))
-        .and_then(|u| sanitize_media_url(&u));
-    let image_url = find_meta_content(html, "property", "og:image")
-        .or_else(|| find_meta_content(html, "name", "twitter:image"))
-        .and_then(|u| sanitize_media_url(&u));
-    let text = find_meta_content(html, "property", "og:description")
-        .or_else(|| find_meta_content(html, "name", "description"))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-
-    let mut items = Vec::new();
-    if let Some(url) = video_url.filter(|u| !u.contains(".m3u8") || has_ffmpeg) {
-        let (w, h) = parse_dimensions_from_url(&url);
-        let is_hls = url.contains(".m3u8");
-        items.push(MediaItemSpec {
-            index: 0,
-            kind: "video".to_string(),
-            thumbnail_url: image_url,
-            formats: vec![VideoFormat {
-                id: "og-video".to_string(),
-                label: if is_hls {
-                    "HLS Stream -> MP4 (FFmpeg)".to_string()
-                } else {
-                    format_resolution_label(w, h, 0, "")
-                },
-                width: w,
-                height: h,
-                bandwidth: 0,
-                ext: "mp4".to_string(),
-                requires_mux: is_hls,
-                video_url: url,
-                audio_url: None,
-            }],
-        });
-    } else if let Some(url) = image_url {
-        let formats = build_twimg_image_variants(&url, 0, 0);
-        if !formats.is_empty() {
-            items.push(MediaItemSpec {
-                index: 0,
-                kind: "image".to_string(),
-                thumbnail_url: Some(url),
-                formats,
-            });
+/// Media of one post, without the posts it quotes: its own attachments, else
+/// the pictures of its article, else what its link card shows.
+fn own_media(node: &Value) -> Vec<Value> {
+    let attached = [
+        "/media_entities2",
+        "/mediaDetails",
+        "/legacy/extended_entities/media",
+        "/extended_entities/media",
+        "/legacy/entities/media",
+        "/entities/media",
+    ]
+    .iter()
+    .filter_map(|path| node.pointer(path)?.as_array())
+    .find(|list| list.iter().any(|m| m.get("media_url_https").is_some()));
+    if let Some(list) = attached {
+        return list.clone();
+    }
+    let photo = |url: &str| serde_json::json!({ "type": "photo", "media_url_https": url });
+    if let Some(article) = node.get("article") {
+        let mut urls = Vec::new();
+        collect_images(article, &mut urls);
+        urls.dedup();
+        if !urls.is_empty() {
+            return urls.iter().map(|url| photo(url)).collect();
         }
     }
+    let Some(bindings) = node
+        .pointer("/card/legacy/binding_values")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let binding = |key: &str, path: &str| {
+        bindings
+            .iter()
+            .find(|b| b.get("key").and_then(Value::as_str) == Some(key))
+            .and_then(|b| b.pointer(path)?.as_str())
+    };
+    // Promoted videos and carousels keep their media in JSON inside the card.
+    let inside_card = binding("unified_card", "/value/string_value")
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|card| {
+            Some(
+                card.get("media_entities")?
+                    .as_object()?
+                    .values()
+                    .cloned()
+                    .collect(),
+            )
+        });
+    inside_card.unwrap_or_else(|| {
+        [
+            "photo_image_full_size_original",
+            "player_image_original",
+            "thumbnail_image_original",
+            "broadcast_thumbnail_original",
+        ]
+        .iter()
+        .find_map(|key| binding(key, "/value/image_value/url"))
+        .map(photo)
+        .into_iter()
+        .collect()
+    })
+}
 
-    if items.is_empty() {
-        return None;
+fn build_post(node: &Value, id: &str, has_ffmpeg: bool) -> InspectedPost {
+    let first = |paths: &[&str]| {
+        paths
+            .iter()
+            .find_map(|path| node.pointer(path)?.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let username = first(&[
+        "/core/user_results/result/core/screen_name",
+        "/core/user_results/result/legacy/screen_name",
+        "/user/screen_name",
+    ]);
+    let created_at = node
+        .pointer("/details/created_at_ms")
+        .and_then(Value::as_u64)
+        .map(|ms| iso_utc(ms / 1000))
+        .unwrap_or_else(|| first(&["/legacy/created_at", "/created_at"]));
+
+    let mut media = own_media(node);
+    // A quoted or reposted post is part of what the user sees, so its media
+    // follows the post's own.
+    for key in [
+        "quoted_tweet_results",
+        "quoted_status_result",
+        "retweeted_status_result",
+    ] {
+        if let Some(inner) = node
+            .get(key)
+            .or_else(|| node.pointer(&format!("/legacy/{key}")))
+            .and_then(|found| found.get("result"))
+        {
+            media.extend(own_media(unwrap_tweet(inner)));
+        }
     }
-
-    let tweet_id = tweet_hint.unwrap_or("").to_string();
-    let username = username_hint.unwrap_or("").to_string();
-    let post_url = canonical_post_url(&username, &tweet_id);
-
-    Some(InspectedPost {
-        tweet_id,
+    let mut items: Vec<MediaItemSpec> = Vec::new();
+    for entry in &media {
+        let Some(item) = parse_media_entry(entry, items.len(), has_ffmpeg) else {
+            continue;
+        };
+        if item.thumbnail_url.is_none()
+            || items
+                .iter()
+                .all(|seen| seen.thumbnail_url != item.thumbnail_url)
+        {
+            items.push(item);
+        }
+    }
+    let is_broadcast = node
+        .pointer("/card/legacy/name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.contains("broadcast") || name.contains("audiospace"))
+        || node
+            .pointer("/card/legacy/binding_values")
+            .is_some_and(|b| {
+                b.as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|b| b.get("key").and_then(Value::as_str) == Some("broadcast_url"))
+            });
+    let notice = if is_broadcast {
+        Some("X does not offer live broadcasts as files. Only the cover picture can be saved.")
+    } else if items.is_empty() {
+        Some("This post has no photo, video or GIF. You can still save its text.")
+    } else {
+        None
+    };
+    InspectedPost {
+        tweet_id: id.to_string(),
+        post_url: canonical_post_url(&username, id),
         username,
-        display_name: String::new(),
-        post_url,
-        created_at: String::new(),
-        text,
+        display_name: first(&[
+            "/core/user_results/result/core/name",
+            "/core/user_results/result/legacy/name",
+            "/user/name",
+        ]),
+        created_at,
+        // X escapes these three in post text, and only these.
+        text: first(&[
+            "/note_tweet/note_tweet_results/result/text",
+            "/details/full_text",
+            "/legacy/full_text",
+            "/text",
+        ])
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&"),
         ffmpeg_available: has_ffmpeg,
         items,
+        selected_item: 0,
+        file_stem: String::new(),
+        notice: notice.map(str::to_string),
+    }
+}
+
+fn canonical_post_url(username: &str, tweet_id: &str) -> String {
+    let user = if username.is_empty() { "i" } else { username };
+    format!("https://x.com/{user}/status/{tweet_id}")
+}
+
+/// Reads one post out of an answer from X. `None` when the answer is about
+/// something else.
+pub fn extract_post(raw: &str, id: &str, has_ffmpeg: bool) -> Option<Lookup> {
+    let root: Value = serde_json::from_str(raw.trim()).ok()?;
+    if let Some(node) = find_tweet(&root, id) {
+        let post = build_post(node, id, has_ffmpeg);
+        return Some(if post.items.is_empty() {
+            Lookup::NoMedia(post)
+        } else {
+            Lookup::Found(post)
+        });
+    }
+    let answer = root
+        .pointer("/data/tweet_result_by_rest_id")
+        .or_else(|| root.pointer("/data/tweetResult"))?;
+    let reason = answer
+        .pointer("/result/reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some(Lookup::Unavailable(
+        if reason.contains("Nsfw") {
+            "X shows this post only to signed-in adults. Sign in to X in the main window, then try again."
+        } else if reason.contains("Protected") {
+            "This account is private. X shows its posts only to approved followers."
+        } else {
+            "X does not show this post. It may be deleted, private or age-restricted."
+        }
+        .to_string(),
+    ))
+}
+
+/// What the page script could read off the screen, used when X itself does not
+/// answer. It has the same fields as `x-tools.js` sends.
+pub fn post_from_page(raw: &str, has_ffmpeg: bool) -> Option<InspectedPost> {
+    let seed: Value = serde_json::from_str(raw.trim()).ok()?;
+    let text = |key: &str| seed.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    let id = text("tweetId");
+    let mut items = Vec::new();
+    for item in seed.get("items")?.as_array()? {
+        let urls: Vec<&str> = item
+            .get("urls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let thumbnail = item.get("thumbnailUrl").and_then(Value::as_str);
+        let entry = if item.get("kind").and_then(Value::as_str) == Some("video") {
+            let is_gif = urls.iter().any(|url| url.contains("/tweet_video/"));
+            serde_json::json!({
+                "type": if is_gif { "animated_gif" } else { "video" },
+                "media_url_https": thumbnail,
+                "video_info": {
+                    "variants": urls.iter().map(|url| serde_json::json!({ "url": url })).collect::<Vec<_>>()
+                }
+            })
+        } else {
+            serde_json::json!({ "media_url_https": urls.first().copied().or(thumbnail) })
+        };
+        items.extend(parse_media_entry(&entry, items.len(), has_ffmpeg));
+    }
+    // A streaming video has no address on the page. That is nothing to offer.
+    let usable = items
+        .iter()
+        .any(|item: &MediaItemSpec| !item.formats.is_empty());
+    usable.then(|| InspectedPost {
+        tweet_id: id.to_string(),
+        username: text("username").to_string(),
+        display_name: String::new(),
+        post_url: canonical_post_url(text("username"), id),
+        created_at: text("createdAt").to_string(),
+        text: text("text").to_string(),
+        ffmpeg_available: has_ffmpeg,
+        items,
+        selected_item: 0,
+        file_stem: String::new(),
+        notice: None,
     })
 }
 
@@ -1268,17 +884,42 @@ pub fn unique_temp_media_path(tag: &str, ext: &str) -> PathBuf {
     env::temp_dir().join(format!("xnow-{tag}-{ts}-{seq}.{ext}"))
 }
 
-pub fn extract_audio_aac_m4a_ffmpeg(
+/// Runs FFmpeg into a `.part` file and renames it when the result is complete,
+/// so a failed run never leaves a broken file under the final name.
+fn run_ffmpeg(
     ffmpeg: &Path,
-    input_path: &Path,
-    out_path: &Path,
+    what: &str,
+    out: &Path,
+    args: impl FnOnce(&mut Command),
 ) -> Result<(), String> {
+    let ext = out.extension().and_then(OsStr::to_str).unwrap_or("tmp");
+    let part = out.with_extension(format!("part.{ext}"));
     let mut cmd = Command::new(ffmpeg);
     apply_no_window(&mut cmd);
-    let output = cmd
-        .args(["-y", "-fflags", "+genpts", "-i"])
-        .arg(input_path)
-        .args([
+    cmd.args(["-y", "-nostdin"]);
+    args(&mut cmd);
+    let result = cmd
+        .arg(&part)
+        .output()
+        .map_err(|error| format!("FFmpeg could not start: {error}"))
+        .and_then(|output| {
+            let written = fs::metadata(&part).is_ok_and(|meta| meta.len() > 0);
+            if output.status.success() && written {
+                return fs::rename(&part, out).map_err(|error| error.to_string());
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr.lines().next_back().unwrap_or("no reason given");
+            Err(format!("FFmpeg could not {what}: {reason}"))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    result
+}
+
+pub fn extract_audio_aac_m4a_ffmpeg(ffmpeg: &Path, input: &Path, out: &Path) -> Result<(), String> {
+    run_ffmpeg(ffmpeg, "save the sound", out, |cmd| {
+        cmd.args(["-fflags", "+genpts", "-i"]).arg(input).args([
             "-vn",
             "-sn",
             "-dn",
@@ -1294,130 +935,56 @@ pub fn extract_audio_aac_m4a_ffmpeg(
             "44100",
             "-movflags",
             "+faststart",
-        ])
-        .arg(out_path)
-        .output()
-        .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(out_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: String = stderr.lines().rev().take(4).collect::<Vec<_>>().join(" | ");
-        return Err(format!(
-            "ffmpeg audio extraction exited with status {}: {tail}",
-            output.status
-        ));
-    }
-    let meta = fs::metadata(out_path).map_err(|e| e.to_string())?;
-    if meta.len() == 0 {
-        let _ = fs::remove_file(out_path);
-        return Err("ffmpeg audio extraction produced an empty file.".to_string());
-    }
-    Ok(())
+        ]);
+    })
 }
 
-pub fn convert_image_ffmpeg(
-    ffmpeg: &Path,
-    input_path: &Path,
-    out_path: &Path,
-    target_ext: &str,
-) -> Result<(), String> {
-    let mut cmd = Command::new(ffmpeg);
-    apply_no_window(&mut cmd);
-    cmd.args(["-y", "-i"])
-        .arg(input_path)
-        .args(["-frames:v", "1"]);
-    if target_ext.eq_ignore_ascii_case("jpg") || target_ext.eq_ignore_ascii_case("jpeg") {
-        cmd.args(["-q:v", "1"]);
-    } else if target_ext.eq_ignore_ascii_case("png") {
-        cmd.args(["-compression_level", "6"]);
-    }
-    let output = cmd
-        .arg(out_path)
-        .output()
-        .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(out_path);
-        return Err(format!("ffmpeg image conversion exited {}", output.status));
-    }
-    let meta = fs::metadata(out_path).map_err(|e| e.to_string())?;
-    if meta.len() == 0 {
-        let _ = fs::remove_file(out_path);
-        return Err("ffmpeg image conversion produced an empty file.".to_string());
-    }
-    Ok(())
+pub fn convert_image_ffmpeg(ffmpeg: &Path, input: &Path, out: &Path) -> Result<(), String> {
+    run_ffmpeg(ffmpeg, "convert the picture", out, |cmd| {
+        cmd.arg("-i").arg(input).args(["-frames:v", "1"]);
+        if out.extension().is_some_and(|ext| ext == "jpg") {
+            cmd.args(["-q:v", "1"]);
+        }
+    })
 }
 
-pub fn convert_mp4_to_gif_ffmpeg(
-    ffmpeg: &Path,
-    input_mp4: &Path,
-    out_gif: &Path,
-) -> Result<(), String> {
-    let mut cmd = Command::new(ffmpeg);
-    apply_no_window(&mut cmd);
-    // Preserve native resolution and source frame timing with a full 256-color palette.
-    let output = cmd
-        .args(["-y", "-i"])
-        .arg(input_mp4)
-        .args([
+/// Keeps the size and frame timing of the source, with a full 256-colour palette.
+pub fn convert_mp4_to_gif_ffmpeg(ffmpeg: &Path, input: &Path, out: &Path) -> Result<(), String> {
+    run_ffmpeg(ffmpeg, "make the GIF", out, |cmd| {
+        cmd.arg("-i").arg(input).args([
             "-vf",
             "split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=floyd_steinberg",
             "-loop",
             "0",
-        ])
-        .arg(out_gif)
-        .output()
-        .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(out_gif);
-        return Err(format!("ffmpeg GIF conversion exited {}", output.status));
-    }
-    let meta = fs::metadata(out_gif).map_err(|e| e.to_string())?;
-    if meta.len() == 0 {
-        let _ = fs::remove_file(out_gif);
-        return Err("ffmpeg GIF conversion produced an empty file.".to_string());
-    }
-    Ok(())
+        ]);
+    })
 }
 
-pub fn download_hls_to_mp4_ffmpeg(
-    ffmpeg: &Path,
-    hls_url: &str,
-    out_mp4: &Path,
-) -> Result<(), String> {
-    if !is_safe_http_url(hls_url) || !is_x_media_url(hls_url) {
-        return Err("Invalid X HLS stream URL.".to_string());
+pub fn download_hls_to_mp4_ffmpeg(ffmpeg: &Path, url: &str, out: &Path) -> Result<(), String> {
+    if !is_x_media_url(url) {
+        return Err("This video is not hosted by X.".to_string());
     }
-    let mut cmd = Command::new(ffmpeg);
-    apply_no_window(&mut cmd);
-    let output = cmd
-        .args([
-            "-y",
-            "-user_agent",
-            DEFAULT_UA,
-            "-referer",
-            "https://x.com/",
-            "-i",
-            hls_url,
-            "-c",
-            "copy",
-            "-bsf:a",
-            "aac_adtstoasc",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(out_mp4)
-        .output()
-        .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(out_mp4);
-        return Err(format!("ffmpeg HLS download exited {}", output.status));
-    }
-    let meta = fs::metadata(out_mp4).map_err(|e| e.to_string())?;
-    if meta.len() == 0 {
-        let _ = fs::remove_file(out_mp4);
-        return Err("ffmpeg HLS download produced an empty file.".to_string());
-    }
-    Ok(())
+    run_ffmpeg(ffmpeg, "save the stream", out, |cmd| {
+        cmd.args(["-rw_timeout", "30000000", "-user_agent", DEFAULT_UA])
+            .args(["-referer", "https://x.com/", "-i", url])
+            .args(["-c", "copy", "-bsf:a", "aac_adtstoasc"])
+            .args(["-movflags", "+faststart"]);
+    })
+}
+
+/// `2023-12-07T18:09:33Z` from Unix seconds.
+fn iso_utc(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn parse_created_date_digits(created_at: &str) -> Option<String> {
@@ -1459,21 +1026,6 @@ fn parse_created_date_digits(created_at: &str) -> Option<String> {
     None
 }
 
-fn format_unix_yyyymmdd_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}{m:02}{d:02}")
-}
-
 pub fn build_source_filename_stem(username: &str, created_at: &str, tweet_id: &str) -> String {
     let cleaned_user: String = username
         .trim()
@@ -1497,13 +1049,10 @@ pub fn build_source_filename_stem(username: &str, created_at: &str, tweet_id: &s
         user_capped = format!("_{user_capped}");
     }
 
-    let date_part = parse_created_date_digits(created_at).unwrap_or_else(|| {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format_unix_yyyymmdd_utc(now_secs)
-    });
+    // An unknown date is left out; today's date would be wrong.
+    let date_part = parse_created_date_digits(created_at)
+        .map(|date| format!("-{date}"))
+        .unwrap_or_default();
 
     let id_part: String = tweet_id
         .chars()
@@ -1512,9 +1061,9 @@ pub fn build_source_filename_stem(username: &str, created_at: &str, tweet_id: &s
         .collect();
     if id_part.is_empty() {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!("{user_capped}-{date_part}-{seq}")
+        format!("{user_capped}{date_part}-{seq}")
     } else {
-        format!("{user_capped}-{date_part}-{id_part}")
+        format!("{user_capped}{date_part}-{id_part}")
     }
 }
 
@@ -1562,361 +1111,279 @@ pub fn build_metadata_json(post: &InspectedPost) -> Result<String, String> {
     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
 }
 
-pub fn cookie_header_and_ct0_from_pairs(
-    pairs: &[(String, String)],
-) -> (Option<String>, Option<String>) {
-    let mut seen = HashSet::new();
-    let mut cookie_parts = Vec::new();
-    let mut ct0 = None;
-    for (k, v) in pairs {
-        let name: String = k
-            .chars()
-            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
-            .collect();
-        let val: String = v
-            .chars()
-            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
-            .collect();
-        if name.is_empty() || val.is_empty() || !seen.insert(name.clone()) {
-            continue;
-        }
-        if name == "ct0" {
-            ct0 = Some(val.clone());
-        }
-        cookie_parts.push(format!("{name}={val}"));
-    }
-    let header = (!cookie_parts.is_empty()).then(|| cookie_parts.join("; "));
-    (header, ct0)
+/// File size from the headers curl saved. After a redirect, the last one counts.
+fn content_length(headers: &str) -> Option<u64> {
+    headers.lines().rev().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().ok())?
+    })
 }
 
-fn escape_curl_config_header(header_name: &str, value: &str) -> Option<String> {
-    let clean: String = value
-        .chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
-        .collect();
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Words for the curl exit codes people actually meet.
+fn curl_error(code: Option<i32>, stderr: &str) -> String {
+    match code {
+        Some(6 | 7) => "Could not reach X. Check your internet connection.".to_string(),
+        Some(22) if stderr.contains("404") => "X no longer has this file.".to_string(),
+        Some(22) => format!("X refused the download ({}).", stderr.trim()),
+        Some(23) => "The file could not be written. Check the free space on your disk.".to_string(),
+        Some(28) => "The download stopped: no data arrived for 30 seconds.".to_string(),
+        _ => format!("The download failed ({}).", stderr.trim()),
     }
-    let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
-    Some(format!("header = \"{header_name}: {escaped}\"\n"))
 }
 
-pub fn build_curl_stdin_headers(cookie_header: Option<&str>, ct0_token: Option<&str>) -> Vec<u8> {
-    let mut buf = String::new();
-    if let Some(cookie) = cookie_header {
-        if let Some(line) = escape_curl_config_header("Cookie", cookie) {
-            buf.push_str(&line);
-        }
-    }
-    if let Some(ct0) = ct0_token {
-        if let Some(line) = escape_curl_config_header("X-Csrf-Token", ct0) {
-            buf.push_str(&line);
-        }
-    }
-    buf.into_bytes()
-}
-
-pub fn run_curl_with_auth_stdin(
-    cmd: &mut Command,
-    url: &str,
-    cookie_header: Option<&str>,
-    ct0_token: Option<&str>,
-) -> std::io::Result<Output> {
-    let send_auth = is_x_app_host(url);
-    let config_bytes = if send_auth {
-        build_curl_stdin_headers(cookie_header, ct0_token)
-    } else {
-        Vec::new()
-    };
-    if !config_bytes.is_empty() {
-        cmd.args(["--config", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&config_bytes);
-        }
-        return child.wait_with_output();
-    }
-    cmd.output()
-}
-
+/// Downloads one file from X. The data goes to a `.part` file that takes the
+/// final name only when complete. A slow download may take as long as it needs;
+/// a stalled one stops after 30 seconds. `progress` gets the bytes so far and
+/// the full size, when X says it.
 pub fn curl_download_file(
     url: &str,
     referer: &str,
-    cookie_header: Option<&str>,
     target_path: &Path,
+    progress: &dyn Fn(u64, Option<u64>),
 ) -> Result<u64, String> {
-    if !is_safe_http_url(url) || !is_x_media_url(url) {
-        return Err("X did not provide a valid media URL.".to_string());
+    if !is_x_media_url(url) || !is_safe_http_url(url) {
+        return Err("X did not provide a valid media address.".to_string());
     }
-    let curl = system_curl_bin();
-    let mut cmd = Command::new(&curl);
+    let mut part = target_path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let headers = unique_temp_media_path("headers", "txt");
+    let mut cmd = Command::new(system_curl_bin());
     apply_no_window(&mut cmd);
-    cmd.args([
-        "--fail",
-        "--location",
-        "--silent",
-        "--show-error",
-        "--retry",
-        "2",
-        "--connect-timeout",
-        "20",
-        "--max-time",
-        "300",
-        "--user-agent",
-        DEFAULT_UA,
-        "--referer",
-    ])
-    .arg(referer)
-    .args(["--header", "Accept: */*", "--output"])
-    .arg(target_path)
-    .arg(url);
-    let output = run_curl_with_auth_stdin(&mut cmd, url, cookie_header, None)
-        .map_err(|error| format!("Unable to start {curl}: {error}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(target_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "{curl} exited with status {}: {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-    let metadata = fs::metadata(target_path).map_err(|error| error.to_string())?;
-    if metadata.len() == 0 {
-        let _ = fs::remove_file(target_path);
-        return Err("The downloaded media file was empty.".to_string());
-    }
-    Ok(metadata.len())
-}
-
-pub fn run_curl_text(
-    url: &str,
-    cookie_header: Option<&str>,
-    ct0_token: Option<&str>,
-) -> Result<String, String> {
-    if !is_safe_http_url(url) || !is_x_media_url(url) {
-        return Err("Invalid X URL.".to_string());
-    }
-    let curl = system_curl_bin();
-    let mut cmd = Command::new(&curl);
-    apply_no_window(&mut cmd);
-    cmd.args([
-        "--fail",
-        "--location",
-        "--silent",
-        "--show-error",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "25",
-        "--user-agent",
-        DEFAULT_UA,
-        "--referer",
-        "https://x.com/",
-        url,
-    ]);
-    let output = run_curl_with_auth_stdin(&mut cmd, url, cookie_header, ct0_token)
-        .map_err(|e| format!("Failed to invoke {curl}: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("HTTP error ({url}): {}", stderr.trim()));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-pub fn inspect_via_http_cascade(
-    url_or_id: &str,
-    cookie_header: Option<&str>,
-    ct0_token: Option<&str>,
-) -> Result<InspectedPost, String> {
-    let tweet_id = tweet_id_from_url(url_or_id).ok_or_else(|| {
-        "Enter a valid X post URL (x.com/user/status/...) or post ID.".to_string()
-    })?;
-    let user_hint = username_from_url(url_or_id);
-    let has_ffmpeg = find_ffmpeg_binary().is_some();
-
-    let token = syndication_token(&tweet_id);
-    let syndication_url =
-        format!("https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token={token}");
-    if let Ok(body) = run_curl_text(&syndication_url, None, None) {
-        if let Some(post) = extract_post_from_json_text(&body, Some(&tweet_id), has_ffmpeg) {
-            return Ok(post);
+    cmd.args(["--fail", "--location", "--silent", "--show-error"])
+        .args(["--proto", "=https", "--max-redirs", "5", "--retry", "2"])
+        .args(["--connect-timeout", "20"])
+        .args(["--speed-limit", "1024", "--speed-time", "30"])
+        .args(["--user-agent", DEFAULT_UA, "--referer", referer])
+        .arg("--dump-header")
+        .arg(&headers)
+        .arg("--output")
+        .arg(&part)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let result = (|| {
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| format!("The download could not start: {error}"))?;
+        while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if let Ok(meta) = fs::metadata(&part) {
+                let total = fs::read_to_string(&headers).ok();
+                progress(meta.len(), total.as_deref().and_then(content_length));
+            }
         }
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(curl_error(output.status.code(), &stderr));
+        }
+        let size = fs::metadata(&part).map_err(|e| e.to_string())?.len();
+        if size == 0 {
+            return Err("X sent an empty file.".to_string());
+        }
+        fs::rename(&part, target_path).map_err(|e| e.to_string())?;
+        Ok(size)
+    })();
+    let _ = fs::remove_file(&headers);
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
     }
-
-    let page_url = if is_safe_http_url(url_or_id) && is_x_app_host(url_or_id) {
-        url_or_id.trim().to_string()
-    } else {
-        format!("https://x.com/i/status/{tweet_id}")
-    };
-    if let Ok(html) = run_curl_text(&page_url, cookie_header, ct0_token) {
-        if let Some(post) =
-            extract_post_from_html(&html, Some(&tweet_id), user_hint.as_deref(), has_ffmpeg)
-        {
-            return Ok(post);
-        }
-    }
-
-    Err("X did not return playable media from public endpoints.".to_string())
-}
-
-pub fn pick_richer_inspected_post(
-    http_post: InspectedPost,
-    mut seed_post: InspectedPost,
-) -> InspectedPost {
-    let same_id = http_post.tweet_id.is_empty()
-        || seed_post.tweet_id.is_empty()
-        || http_post.tweet_id == seed_post.tweet_id;
-    let seed_has_formats = seed_post.items.iter().any(|item| !item.formats.is_empty());
-    if !same_id || !seed_has_formats {
-        return http_post;
-    }
-    let http_formats: usize = http_post.items.iter().map(|i| i.formats.len()).sum();
-    let seed_formats: usize = seed_post.items.iter().map(|i| i.formats.len()).sum();
-    if seed_post.items.len() > http_post.items.len()
-        || (http_post.username.is_empty() && !seed_post.username.is_empty())
-        || (seed_post.items.len() == http_post.items.len() && seed_formats > http_formats)
-    {
-        if seed_post.username.is_empty() && !http_post.username.is_empty() {
-            seed_post.username = http_post.username;
-        }
-        if seed_post.display_name.is_empty() && !http_post.display_name.is_empty() {
-            seed_post.display_name = http_post.display_name;
-        }
-        if seed_post.text.is_empty() && !http_post.text.is_empty() {
-            seed_post.text = http_post.text;
-        }
-        if seed_post.created_at.is_empty() && !http_post.created_at.is_empty() {
-            seed_post.created_at = http_post.created_at;
-        }
-        return seed_post;
-    }
-    http_post
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const VIDEO: &str = include_str!("../tests-data/post-video.json");
+    const PHOTO: &str = include_str!("../tests-data/post-photo.json");
+    const QUOTE: &str = include_str!("../tests-data/post-quote.json");
+    const TEXT: &str = include_str!("../tests-data/post-text.json");
+    const MISSING: &str = include_str!("../tests-data/post-missing.json");
+    const BROADCAST: &str = include_str!("../tests-data/post-broadcast.json");
+
+    fn found(raw: &str, id: &str) -> InspectedPost {
+        match extract_post(raw, id, false) {
+            Some(Lookup::Found(post)) => post,
+            other => panic!("expected media, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn parses_x_and_twitter_status_urls_and_rejects_foreign_hosts() {
+    fn finds_the_post_in_whatever_was_pasted() {
+        let id = Some("1732824684683784516".to_string());
+        for text in [
+            "https://x.com/SpaceX/status/1732824684683784516?s=20",
+            "x.com/SpaceX/status/1732824684683784516",
+            "Look at this https://twitter.com/SpaceX/status/1732824684683784516.",
+            "https://mobile.twitter.com/SpaceX/statuses/1732824684683784516",
+            "https://x.com/i/web/status/1732824684683784516",
+            "https://X.com/SpaceX/article/1732824684683784516",
+            "https://www.fixvx.com/SpaceX/status/1732824684683784516",
+            "https://nitter.net/SpaceX/status/1732824684683784516#m",
+            "(https://x.com/SpaceX/status/1732824684683784516)",
+            " 1732824684683784516 ",
+        ] {
+            assert_eq!(parse_post_link(text).map(|link| link.id), id, "{text}");
+        }
         assert_eq!(
-            tweet_id_from_url("https://x.com/eliza_huang/status/1899999999999999999/photo/1?s=20"),
-            Some("1899999999999999999".to_string())
-        );
-        assert_eq!(
-            tweet_id_from_url("https://twitter.com/jack/status/20"),
+            parse_post_link("https://x.com/jack/status/20").map(|link| link.id),
             Some("20".to_string())
         );
+        for text in [
+            "",
+            "https://evil.example/user/status/1234567890123",
+            "https://notx.com/user/status/1234567890123",
+            "https://x.com/SpaceX",
+            "https://x.com/SpaceX/status/",
+            "hello 123456",
+        ] {
+            assert_eq!(parse_post_link(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_link_names_its_author_and_its_item() {
+        let link = parse_post_link("https://x.com/NASA/status/123456/photo/2").unwrap();
         assert_eq!(
-            tweet_id_from_url("https://fxtwitter.com/user/status/1234567890123"),
-            Some("1234567890123".to_string())
+            (link.username.as_deref(), link.item),
+            (Some("NASA"), Some(1))
         );
+        let link = parse_post_link("https://x.com/i/status/123456").unwrap();
+        assert_eq!((link.username, link.item), (None, None));
+    }
+
+    #[test]
+    fn reads_every_quality_of_a_video_from_x_today() {
+        let post = found(VIDEO, "1732824684683784516");
+        assert_eq!(post.username, "SpaceX");
+        assert!(post.text.starts_with("At dawn from the gateway to Mars"));
+        assert_eq!(post.created_at, "2023-12-07T18:09:33Z");
+        assert_eq!(post.items.len(), 1);
+        let item = &post.items[0];
+        assert_eq!(item.kind, "video");
+        let labels: Vec<&str> = item.formats.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["1080p", "720p", "360p", "270p"]);
         assert_eq!(
-            tweet_id_from_url("https://evil.example/user/status/1234567890123"),
+            (item.formats[0].width, item.formats[0].height),
+            (1920, 1080)
+        );
+        // 10,368 kbit/s for 114.322 s.
+        assert_eq!(item.formats[0].approx_bytes, Some(148_161_312));
+    }
+
+    #[test]
+    fn reads_a_photo_and_offers_only_addresses_x_serves() {
+        let post = found(PHOTO, "2136220373238645168");
+        let formats = &post.items[0].formats;
+        assert_eq!(post.items[0].kind, "image");
+        assert!(formats[0].video_url.ends_with("?format=jpg&name=orig"));
+        assert!(formats[1].video_url.ends_with("?format=png&name=4096x4096"));
+        // The original exists only in the format it was posted in.
+        assert!(!formats
+            .iter()
+            .any(|f| f.video_url.contains("png&name=orig")));
+        assert_eq!((formats[0].width, formats[0].height), (8000, 4501));
+        assert_eq!((formats[1].width, formats[1].height), (4096, 2305));
+    }
+
+    #[test]
+    fn a_png_photo_keeps_its_original_first() {
+        let formats = image_formats(
+            "https://pbs.twimg.com/media/Ab?format=png&name=small",
+            3000,
+            1500,
+        );
+        assert_eq!(formats[0].ext, "png");
+        assert!(formats[0]
+            .video_url
+            .ends_with("/media/Ab?format=png&name=orig"));
+        assert_eq!((formats[2].width, formats[2].height), (2048, 1024));
+        let webp = image_formats("https://pbs.twimg.com/media/Ab.webp", 0, 0);
+        assert_eq!(
+            webp[0].video_url,
+            "https://pbs.twimg.com/media/Ab?format=jpg&name=orig"
+        );
+    }
+
+    #[test]
+    fn a_quoted_posts_media_belongs_to_the_post_that_was_asked_for() {
+        let post = found(QUOTE, "2135519149774532870");
+        assert!(post.text.starts_with("holy grail"));
+        assert_eq!(post.tweet_id, "2135519149774532870");
+        assert_eq!(post.items.len(), 2);
+        assert!(post.items.iter().all(|item| item.kind == "video"));
+        assert_eq!(post.items[1].index, 1);
+    }
+
+    #[test]
+    fn another_post_is_never_returned_as_the_one_asked_for() {
+        assert_eq!(
+            extract_post(QUOTE, "999", false),
+            extract_post(MISSING, "999", false)
+        );
+        assert!(!matches!(
+            extract_post(VIDEO, "999", false),
+            Some(Lookup::Found(_))
+        ));
+        assert_eq!(
+            extract_post(r#"{"data":{"viewer":{}}}"#, "999", false),
             None
         );
+        assert_eq!(extract_post("not json", "999", false), None);
+    }
+
+    #[test]
+    fn a_text_post_and_a_missing_post_are_told_apart() {
+        match extract_post(TEXT, "20", false) {
+            Some(Lookup::NoMedia(post)) => {
+                assert_eq!(post.username, "jack");
+                assert!(post.notice.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            extract_post(MISSING, "1899999999999999999", false),
+            Some(Lookup::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn a_broadcast_offers_its_cover_and_says_so() {
+        let post = found(BROADCAST, "2136054423281406069");
+        assert_eq!(post.items[0].kind, "image");
+        assert!(post.notice.unwrap().contains("broadcast"));
+    }
+
+    #[test]
+    fn older_answers_with_long_text_and_a_gif_still_work() {
+        let json = r#"{"data":{"tweetResult":{"result":{"__typename":"TweetWithVisibilityResults","tweet":{
+          "rest_id":"555666777888",
+          "core":{"user_results":{"result":{"legacy":{"screen_name":"x_creator","name":"Creator"}}}},
+          "note_tweet":{"note_tweet_results":{"result":{"text":"Long &amp; full text"}}},
+          "legacy":{"id_str":"555666777888","created_at":"Wed Oct 10 20:19:24 +0000 2018","full_text":"Truncated",
+            "extended_entities":{"media":[{"type":"animated_gif",
+              "media_url_https":"https://pbs.twimg.com/tweet_video_thumb/XYZ.jpg",
+              "video_info":{"variants":[{"bitrate":0,"content_type":"video/mp4","url":"https://video.twimg.com/tweet_video/XYZ.mp4"}]}}]}}
+        }}}}}"#;
+        let Some(Lookup::Found(post)) = extract_post(json, "555666777888", true) else {
+            panic!("not found");
+        };
         assert_eq!(
-            tweet_id_from_url("1899999999999999999"),
-            Some("1899999999999999999".to_string())
+            (post.username.as_str(), post.text.as_str()),
+            ("x_creator", "Long & full text")
         );
-    }
-
-    #[test]
-    fn syndication_json_extracts_multi_photo_and_video_variants() {
-        let json = r#"{
-          "id_str": "189000111222333444",
-          "text": "Testing multi-media post",
-          "created_at": "2026-11-20T10:30:00.000Z",
-          "user": { "screen_name": "benedictusrey", "name": "Benedictus RH" },
-          "mediaDetails": [
-            {
-              "type": "video",
-              "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/9911/pu/img/thumb.jpg",
-              "original_info": { "width": 1280, "height": 720 },
-              "video_info": {
-                "variants": [
-                  { "content_type": "application/x-mpegURL", "url": "https://video.twimg.com/ext_tw_video/9911/pl/stream.m3u8" },
-                  { "bitrate": 832000, "content_type": "video/mp4", "url": "https://video.twimg.com/ext_tw_video/9911/pu/vid/avc1/640x360/low.mp4" },
-                  { "bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/ext_tw_video/9911/pu/vid/avc1/1280x720/hd.mp4" }
-                ]
-              }
-            },
-            {
-              "type": "photo",
-              "media_url_https": "https://pbs.twimg.com/media/AbCdEfG?format=png&name=small",
-              "original_info": { "width": 1600, "height": 900 }
-            }
-          ]
-        }"#;
-
-        let post =
-            extract_post_from_json_text(json, Some("189000111222333444"), false).expect("parsed");
-        assert_eq!(post.username, "benedictusrey");
-        assert_eq!(post.display_name, "Benedictus RH");
-        assert_eq!(post.items.len(), 2);
-        assert_eq!(post.items[0].kind, "video");
-        assert_eq!(post.items[0].formats.len(), 2);
-        assert_eq!(post.items[0].formats[0].width, 1280);
-        assert!(post.items[0].formats[0].video_url.contains("hd.mp4"));
-        assert_eq!(post.items[1].kind, "image");
-        assert_eq!(post.items[1].formats[0].ext, "png");
-        assert!(post.items[1].formats[0].video_url.contains("name=orig"));
-    }
-
-    #[test]
-    fn graphql_tweet_node_extracts_note_tweet_and_animated_gif() {
-        let json = r#"{
-          "data": {
-            "tweetResult": {
-              "result": {
-                "rest_id": "555666777888",
-                "core": {
-                  "user_results": {
-                    "result": {
-                      "legacy": { "screen_name": "x_creator", "name": "Creator" }
-                    }
-                  }
-                },
-                "note_tweet": {
-                  "note_tweet_results": {
-                    "result": { "text": "Long form post body text" }
-                  }
-                },
-                "legacy": {
-                  "id_str": "555666777888",
-                  "created_at": "Wed Oct 10 20:19:24 +0000 2018",
-                  "full_text": "Truncated...",
-                  "extended_entities": {
-                    "media": [{
-                      "type": "animated_gif",
-                      "media_url_https": "https://pbs.twimg.com/tweet_video_thumb/XYZ.jpg",
-                      "video_info": {
-                        "variants": [{
-                          "bitrate": 0,
-                          "content_type": "video/mp4",
-                          "url": "https://video.twimg.com/tweet_video/XYZ.mp4"
-                        }]
-                      }
-                    }]
-                  }
-                }
-              }
-            }
-          }
-        }"#;
-
-        let post = extract_post_from_json_text(json, Some("555666777888"), true).expect("parsed");
-        assert_eq!(post.username, "x_creator");
-        assert_eq!(post.text, "Long form post body text");
         assert_eq!(post.items[0].kind, "gif");
-        assert_eq!(post.items[0].formats.len(), 2);
-        assert_eq!(post.items[0].formats[0].ext, "gif");
-        assert_eq!(post.items[0].formats[1].ext, "mp4");
+        let exts: Vec<&str> = post.items[0]
+            .formats
+            .iter()
+            .map(|f| f.ext.as_str())
+            .collect();
+        assert_eq!(exts, ["gif", "mp4"]);
         assert_eq!(
             build_source_filename_stem(&post.username, &post.created_at, &post.tweet_id),
             "x_creator-20181010-555666777888"
@@ -1924,57 +1391,66 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_x_media_urls_and_escapes_curl_headers() {
-        let evil_json = r#"{"id_str":"12345","mediaDetails":[{"type":"photo","media_url_https":"https://evil.example/a.jpg"}]}"#;
-        assert!(extract_post_from_json_text(evil_json, Some("12345"), false).is_none());
-
-        assert!(is_x_app_host("https://x.com/home"));
-        assert!(!is_x_app_host("https://video.twimg.com/v.mp4"));
-        assert!(!is_x_app_host("https://evilx.com/home"));
-
-        let raw = build_curl_stdin_headers(Some("auth_token=\"a\\b\"\r\nurl=evil"), Some("tok\n"));
-        let text = String::from_utf8(raw).expect("utf8");
-        assert!(text.contains("header = \"Cookie: auth_token=\\\"a\\\\b\\\"url=evil\""));
-        assert!(text.contains("header = \"X-Csrf-Token: tok\""));
-        assert_eq!(text.lines().count(), 2);
+    fn a_stream_only_video_stays_a_video_without_ffmpeg() {
+        let entry = serde_json::json!({
+            "type": "video",
+            "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/9/pu/img/t.jpg",
+            "video_info": { "variants": [{ "url": "https://video.twimg.com/ext_tw_video/9/pl/s.m3u8" }] }
+        });
+        let item = parse_media_entry(&entry, 0, false).unwrap();
+        assert_eq!((item.kind.as_str(), item.formats.len()), ("video", 0));
+        assert!(item.note.unwrap().contains("FFmpeg"));
+        assert_eq!(parse_media_entry(&entry, 0, true).unwrap().formats.len(), 1);
     }
 
     #[test]
-    fn html_fallback_parses_og_video_and_probe_resolves_once() {
-        let html = r#"<html><head>
-          <meta property="og:video" content="https://video.twimg.com/ext_tw_video/42/pu/vid/720x1280/clip.mp4?tag=12" />
-          <meta property="og:image" content="https://pbs.twimg.com/ext_tw_video_thumb/42/pu/img/thumb.jpg" />
-          <meta property="og:description" content="Sample post text" />
-        </head></html>"#;
-        let post =
-            extract_post_from_html(html, Some("424242"), Some("alice"), false).expect("html");
-        assert_eq!(post.username, "alice");
-        assert_eq!(post.items[0].kind, "video");
-        assert_eq!(post.items[0].formats[0].width, 720);
-
-        let state = DownloaderProbeState::default();
-        let (tx, mut rx) = oneshot::channel();
-        state.register_probe("req-1".to_string(), tx);
-        assert!(!state.resolve_probe("wrong", "no".to_string()));
-        assert!(state.resolve_probe("req-1", "{\"ok\":true}".to_string()));
-        assert!(!state.resolve_probe("req-1", "dup".to_string()));
-        assert_eq!(rx.try_recv().ok().as_deref(), Some("{\"ok\":true}"));
+    fn what_the_page_shows_is_a_usable_fallback() {
+        let seed = r#"{"xnowSeed":true,"tweetId":"123456","username":"nasa","items":[
+          {"kind":"video","thumbnailUrl":"https://pbs.twimg.com/ext_tw_video_thumb/7/pu/img/t.jpg",
+           "urls":["https://video.twimg.com/ext_tw_video/7/pu/vid/avc1/1280x720/a.mp4"]},
+          {"kind":"image","urls":["https://pbs.twimg.com/media/Zz?format=jpg&name=small"]}]}"#;
+        let post = post_from_page(seed, false).unwrap();
+        assert_eq!(post.items.len(), 2);
+        assert_eq!(post.items[0].formats[0].label, "720p");
+        assert_eq!(post.post_url, "https://x.com/nasa/status/123456");
+        assert_eq!(post_from_page(r#"{"items":[]}"#, false), None);
     }
 
     #[test]
-    fn webp_source_prefers_compatible_jpg_first_and_sanitizes_reserved_stems() {
-        let formats = build_twimg_image_variants(
-            "https://pbs.twimg.com/media/CompatTest?format=webp&name=medium",
-            1920,
-            1080,
+    fn the_clicked_picture_selects_its_item() {
+        let post = found(QUOTE, "2135519149774532870");
+        let thumb = post.items[1].thumbnail_url.clone().unwrap();
+        assert_eq!(item_for_hint(&post.items, &thumb), Some(1));
+        assert_eq!(item_for_hint(&post.items, "blob:https://x.com/1"), None);
+        assert_eq!(
+            media_key("https://pbs.twimg.com/media/AbC?format=jpg&name=small"),
+            media_key("https://pbs.twimg.com/media/AbC.jpg:large")
         );
-        assert_eq!(formats.first().map(|f| f.ext.as_str()), Some("jpg"));
-        assert!(formats[0].video_url.contains("format=jpg&name=orig"));
-        assert!(formats
-            .iter()
-            .any(|f| f.ext == "png" && f.video_url.contains("name=orig")));
-        assert!(!formats.iter().any(|f| f.ext == "webp"));
+    }
 
+    #[test]
+    fn media_from_other_hosts_is_refused() {
+        let evil = r#"{"id_str":"12345","text":"x","mediaDetails":[{"type":"photo","media_url_https":"https://evil.example/a.jpg"}]}"#;
+        assert!(matches!(
+            extract_post(evil, "12345", false),
+            Some(Lookup::NoMedia(_))
+        ));
+        assert!(is_x_media_url("https://pbs.twimg.com/media/a.jpg"));
+        for url in [
+            "https://twimg.com.evil.example/a",
+            "https://a@evil.example/",
+            "http://pbs.twimg.com/a",
+        ] {
+            assert!(!is_x_media_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_date_is_left_out_of_the_file_name() {
+        assert_eq!(
+            build_source_filename_stem("nasa", "", "998877"),
+            "nasa-998877"
+        );
         assert_eq!(
             build_source_filename_stem("CON", "2026-11-25T00:00:00Z", "998877"),
             "_CON-20261125-998877"
@@ -1982,18 +1458,29 @@ mod tests {
     }
 
     #[test]
-    fn strips_media_extension_on_twimg_variants_and_accepts_fixvx_subdomain() {
-        let formats =
-            build_twimg_image_variants("https://pbs.twimg.com/media/ABC123.jpg", 800, 600);
-        assert!(formats
-            .iter()
-            .any(|f| f.video_url == "https://pbs.twimg.com/media/ABC123?format=jpg&name=orig"));
-        assert!(formats
-            .iter()
-            .any(|f| f.video_url == "https://pbs.twimg.com/media/ABC123?format=png&name=orig"));
-        assert_eq!(
-            tweet_id_from_url("https://www.fixvx.com/user/status/123456"),
-            Some("123456".to_string())
-        );
+    fn dates_convert_from_unix_time() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn the_size_comes_from_the_last_response() {
+        let headers = "HTTP/1.1 302\r\nContent-Length: 0\r\n\r\nHTTP/2 200\r\ncontent-length: 1237645\r\n\r\n";
+        assert_eq!(content_length(headers), Some(1_237_645));
+        assert_eq!(content_length("HTTP/2 200\r\n"), None);
+    }
+
+    #[test]
+    fn a_failed_download_leaves_no_file() {
+        let target = unique_temp_media_path("refused", "jpg");
+        assert!(curl_download_file(
+            "https://evil.example/a.jpg",
+            "https://x.com/",
+            &target,
+            &|_, _| {}
+        )
+        .is_err());
+        assert!(!target.exists());
+        assert!(curl_error(Some(28), "").contains("30 seconds"));
     }
 }

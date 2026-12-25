@@ -2,69 +2,25 @@
 // X-Now — High-performance desktop client for X (https://github.com/benedictusrey/X-Now)
 // Licensed under the MIT License.
 
-// X-Now Settings panel: a sheet that slides out from X's left panel, grouped the
-// way X groups its own settings. The native store (settings.json) is the source of
-// truth. Changes show at once, then save in order; a rejected value reverts the
-// screen and shows why.
+// X-Now Settings and About: one window over X, with its sections on the left. The
+// native store (settings.json) is the source of truth. Changes show at once, then
+// save in order; a rejected value reverts the screen and shows why.
 (function () {
   if (window.__xnowSettingsInstalled) return;
   window.__xnowSettingsInstalled = true;
 
-  // Replaced by the native side with the same brand data URI as x-rail.js.
+  // Both are filled in by the native side (`helper_script` in lib.rs).
   const BRAND_ICON = "__XNOW_BRAND_ICON__";
+  const VERSION = "__XNOW_VERSION__";
+  const REPO = "https://github.com/benedictusrey/X-Now";
+  const AUTHOR = "https://github.com/benedictusrey";
   const LOAD_RETRY_MS = 500;
   const LOAD_RETRIES = 10;
-  const SVG_NS = "http://www.w3.org/2000/svg";
 
-  const state = { view: null, open: false, lastFocus: null };
+  const { invoke, el, icon, trapFocus } = window.__xnowTools;
+  const state = { view: null, open: false, section: "window", lastFocus: null, releaseFocus: null };
   const controls = [];
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-
-  // One icon set, 24px grid, 1.6 stroke, drawn with currentColor. Generic UI
-  // glyphs only; no logos are redrawn here.
-  const ICONS = {
-    close: [{ d: "M18 6 6 18" }, { d: "M6 6l12 12" }],
-    window: [{ d: "M3 6.5A2.5 2.5 0 0 1 5.5 4h13A2.5 2.5 0 0 1 21 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z" }, { d: "M3 9h18" }],
-    minimize: [{ d: "M14 10 21 3" }, { d: "M15 3h6v6" }, { d: "M10 14 3 21" }, { d: "M9 21H3v-6" }],
-    moon: [{ d: "M20.4 14.5A8.5 8.5 0 0 1 9.5 3.6a8.5 8.5 0 1 0 10.9 10.9z" }],
-    speaker: [{ d: "M11 5 6 9H3v6h3l5 4z" }, { d: "M15.5 8.5a5 5 0 0 1 0 7" }, { d: "M18.5 5.5a9 9 0 0 1 0 13" }],
-    folder: [{ d: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }],
-    sun: [{ circle: [12, 12, 4] }, { d: "M12 2v2" }, { d: "M12 20v2" }, { d: "M4.9 4.9l1.4 1.4" }, { d: "M17.7 17.7l1.4 1.4" }, { d: "M2 12h2" }, { d: "M20 12h2" }, { d: "M4.9 19.1l1.4-1.4" }, { d: "M17.7 6.3l1.4-1.4" }],
-  };
-
-  function icon(name) {
-    const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("aria-hidden", "true");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "1.6");
-    svg.setAttribute("stroke-linecap", "round");
-    svg.setAttribute("stroke-linejoin", "round");
-    for (const part of ICONS[name] || []) {
-      if (part.circle) {
-        const [cx, cy, r] = part.circle;
-        const node = document.createElementNS(SVG_NS, "circle");
-        node.setAttribute("cx", String(cx));
-        node.setAttribute("cy", String(cy));
-        node.setAttribute("r", String(r));
-        svg.appendChild(node);
-      } else {
-        const node = document.createElementNS(SVG_NS, "path");
-        node.setAttribute("d", part.d);
-        svg.appendChild(node);
-      }
-    }
-    return svg;
-  }
-
-  function invoke(command, args) {
-    const call = window.__TAURI__?.core?.invoke;
-    if (typeof call !== "function") {
-      return Promise.reject(new Error("X-Now native bridge is unavailable."));
-    }
-    return call(command, args);
-  }
 
   // ── Quiet hours ──────────────────────────────────────────────────────────
   // Local time is only known to the page, so the schedule is evaluated here.
@@ -85,6 +41,13 @@
     return start < end ? now >= start && now < end : now >= start || now < end;
   }
   window.__xnowQuietActive = quietActive;
+
+  // Times to read follow the user's 12 or 24 hour clock, like the time fields do.
+  const showTime = minutes => new Date(2000, 0, 1, 0, minutes).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  function clock(minutes) {
+    const pad = n => String(n).padStart(2, "0");
+    return `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
+  }
 
   function enforceQuiet() {
     if (!quietActive(window.__xnowSettings)) return;
@@ -116,11 +79,15 @@
     if (reduce) root.dataset.xnowMotion = "reduce";
     else if (view.motion === "full") root.dataset.xnowMotion = "full";
     else delete root.dataset.xnowMotion;
-    root.classList.toggle("xnow-focus-layout", Boolean(view.focusLayout));
+    root.toggleAttribute("data-xnow-focus", Boolean(view.focusLayout));
     enforceQuiet();
+    window.dispatchEvent(new Event("xnow:settings-applied"));
   }
-  reducedMotion?.addEventListener?.("change", () => {
-    if (state.view) applyToPage(state.view);
+  const reapply = () => { if (state.view) applyToPage(state.view); };
+  reducedMotion?.addEventListener?.("change", reapply);
+  window.addEventListener("xnow:page-rebuilt", () => {
+    if (sheet && !sheet.isConnected) document.body?.append(scrim, sheet);
+    reapply();
   });
 
   // Writes and native refreshes serialize on one queue; `writeSeq` prevents
@@ -147,12 +114,12 @@
   }
 
   function save(patch) {
+    // Nothing is loaded yet, so the screen shows no real value to change.
+    if (!state.view) return writes;
     writeSeq += 1;
-    if (state.view) {
-      Object.assign(state.view, patch);
-      applyToPage(state.view);
-      render();
-    }
+    Object.assign(state.view, patch);
+    applyToPage(state.view);
+    render();
     writes = writes.then(() => write(patch));
     return writes;
   }
@@ -173,12 +140,12 @@
   }
 
   // ── DOM helpers ──────────────────────────────────────────────────────────
-  // X keeps its own Background in the night_mode cookie (0 = Default, 2 = Lights out)
-  // and applies it when X loads. The Theme row writes that same cookie, then reloads
-  // X. The panel reopens after the reload.
+  // X keeps its own Background in the night_mode cookie (0 = Default, 1 = Dim,
+  // 2 = Lights out). Before X has set one, the page colour answers.
   function readXTheme() {
     const value = (document.cookie.match(/(?:^|;\s*)night_mode=(\d)/) || [])[1];
-    return value === "0" ? "light" : value === "2" ? "dark" : null;
+    const light = value ? value === "0" : document.documentElement.dataset.xnowTheme === "light";
+    return light ? "light" : "dark";
   }
 
   // Waits until test() returns a truthy value, or gives up after ms.
@@ -201,15 +168,20 @@
     if (themeBusy) return;
     themeBusy = true;
     const home = location.pathname;
-    const index = theme === "light" ? 0 : 1;
     const want = theme === "light" ? "rgb(255, 255, 255)" : "rgb(0, 0, 0)";
-    const radioGroup = () => Array.from(document.querySelectorAll('[role="radiogroup"]'))
-      .find(group => group.textContent.includes("Default") && group.textContent.includes("Lights out"));
+    // The Background group is the one with two or three choices, light first and
+    // black last. Its labels are translated, so they cannot identify it.
+    const backgroundRadio = () => {
+      const radios = Array.from(document.querySelectorAll('[role="radiogroup"]:not(.xnow-ui *)'))
+        .map(group => group.querySelectorAll('[role="radio"]'))
+        .find(found => found.length === 2 || found.length === 3);
+      return radios?.[theme === "light" ? 0 : radios.length - 1];
+    };
     let applied = false;
     try {
       history.pushState({}, "", "/settings/display");
       window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
-      const radio = await until(() => radioGroup()?.querySelectorAll('[role="radio"]')[index], 4000);
+      const radio = await until(backgroundRadio, 4000);
       if (radio) {
         const box = radio.getBoundingClientRect();
         // Our own overlay sits over X's controls while the panel is open. Let the hit
@@ -229,13 +201,6 @@
       render();
     }
     if (!applied) window.showToast?.("X did not change its Background. Try again.", "error");
-  }
-
-  function el(tag, className, text) {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    return node;
   }
 
   function control(node) {
@@ -291,21 +256,20 @@
     return control(wrap);
   }
 
-  // One tab stop per group (the selected option). Arrow keys move the selection,
-  // as they do in every native radio group. A single pill slides under the
-  // selected option.
-  function segmented(key, options, label, link = {}) {
-    const pick = link.write ?? (value => save({ [key]: value }));
-    const current = link.read ?? (() => state.view?.[key]);
-    const group = el("div", "xnow-seg");
+  // One tab stop per group. Arrow keys move the selection, as they do in every
+  // native radio group. `draw` fills a button that shows more than its name.
+  function choice(key, options, label, { read, write, className = "xnow-seg", draw } = {}) {
+    const pick = write ?? (value => save({ [key]: value }));
+    const current = read ?? (() => state.view?.[key]);
+    const group = el("div", className);
     group.setAttribute("role", "radiogroup");
     group.setAttribute("aria-label", label);
-    const pill = el("span", "xnow-seg-pill");
-    group.append(pill);
     const buttons = options.map(([value, text]) => {
-      const button = el("button", null, text);
+      const button = el("button");
       button.type = "button";
       button.setAttribute("role", "radio");
+      if (draw) button.append(draw(value));
+      button.append(text);
       button.addEventListener("click", () => pick(value));
       group.append(button);
       return [value, button];
@@ -321,14 +285,12 @@
     });
     group.sync = () => {
       const selected = current();
-      buttons.forEach(([value, button]) => {
+      const known = buttons.some(([value]) => value === selected);
+      buttons.forEach(([value, button], index) => {
         const on = value === selected;
         button.setAttribute("aria-checked", String(on));
-        button.tabIndex = on ? 0 : -1;
-        if (on) {
-          pill.style.width = `${button.offsetWidth}px`;
-          pill.style.transform = `translateX(${button.offsetLeft}px)`;
-        }
+        // A group without a selection can still be reached with Tab.
+        button.tabIndex = on || (!known && index === 0) ? 0 : -1;
       });
     };
     return control(group);
@@ -348,48 +310,30 @@
     });
     input.sync = () => {
       const minutes = state.view?.[key] ?? 0;
-      const pad = n => String(n).padStart(2, "0");
-      input.value = `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
+      input.value = clock(minutes);
     };
     return control(input);
   }
 
-  // A row: label and description on the left, the control on the right. Wide
-  // controls (segmented, sliders) stack under the label instead.
-  function row(label, description, node, stacked = false) {
-    const wrapper = el("div", stacked ? "xnow-row is-stacked" : "xnow-row");
-    const text = el("div", "xnow-row-text");
-    text.append(el("div", "xnow-row-label", label));
-    if (description) text.append(el("div", "xnow-row-desc", description));
+  // A row: label and description on the left, the control on the right. Clicking
+  // the text of a switch works too.
+  let rowCount = 0;
+  function row(label, description, node) {
+    const wrapper = el("div", "xnow-row");
+    const isSwitch = node.getAttribute("role") === "switch";
+    const text = el(isSwitch ? "label" : "div", "xnow-row-text");
+    if (isSwitch) {
+      node.id = `xnow-set-${rowCount += 1}`;
+      text.htmlFor = node.id;
+    }
+    text.append(el("span", "xnow-row-label", label), el("span", "xnow-row-desc", description));
     wrapper.append(text, node);
     return wrapper;
   }
 
-  // A section: an icon tile and a heading, then one inset surface holding the rows
-  // (X's settings style).
-  function section(title, iconName, nodes) {
-    const wrapper = el("section", "xnow-set-section");
-    const heading = el("div", "xnow-set-heading");
-    const tile = el("span", "xnow-set-tile");
-    tile.append(icon(iconName));
-    heading.append(tile, el("h3", null, title));
-    const group = el("div", "xnow-group");
-    group.append(...nodes);
-    wrapper.append(heading, group);
-    return wrapper;
-  }
-
-  function agoText(savedAtSeconds) {
-    const minutes = Math.round((Date.now() / 1000 - savedAtSeconds) / 60);
-    if (minutes < 1) return "just now";
-    if (minutes < 60) return `${minutes} min ago`;
-    const hours = Math.round(minutes / 60);
-    if (hours < 24) return `${hours} h ago`;
-    return new Date(savedAtSeconds * 1000).toLocaleDateString();
-  }
-
   // Rebuilt only when the history changes. Rebuilding on every save would drop
   // keyboard focus from the "Show in folder" button.
+  const savedAt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
   function savedList() {
     const list = el("div", "xnow-saved");
     list.sync = () => {
@@ -399,7 +343,7 @@
       list.dataset.key = key;
       list.replaceChildren();
       if (!items.length) {
-        list.append(el("p", "xnow-empty", "No saves yet. Open Downloader or right-click media to save it."));
+        list.append(el("p", "xnow-empty", "Nothing saved yet. Right-click a photo or video on X, or open the Downloader."));
         return;
       }
       items.forEach(item => {
@@ -408,7 +352,7 @@
         const name = item.path.split(/[\\/]/).pop();
         text.append(
           el("div", "xnow-row-label xnow-ellipsis", name),
-          el("div", "xnow-row-desc", `${item.kind === "video" ? "Video" : "Image"}, ${agoText(item.savedAt)}`)
+          el("div", "xnow-row-desc", `${{ video: "Video", audio: "Audio" }[item.kind] || "Image"}, ${savedAt.format(item.savedAt * 1000)}`)
         );
         const reveal = el("button", "xnow-pill", "Show in folder");
         reveal.type = "button";
@@ -424,119 +368,269 @@
     return control(list);
   }
 
-  // ── Sheet ────────────────────────────────────────────────────────────────
+  // The day as a ruler: the quiet hours are filled, and a line marks the time now.
+  // A window that crosses midnight shows as two pieces.
+  function dayRuler() {
+    const wrap = el("div", "xnow-day");
+    wrap.setAttribute("aria-hidden", "true");
+    const bar = el("div", "xnow-day-bar");
+    const pieces = [el("span", "xnow-day-quiet"), el("span", "xnow-day-quiet")];
+    const now = el("span", "xnow-day-now");
+    bar.append(...pieces, now);
+    const hours = el("div", "xnow-day-hours");
+    [0, 6, 12, 18, 24].forEach(hour => hours.append(el("span", null, showTime(hour * 60))));
+    wrap.append(bar, hours);
+    wrap.sync = () => {
+      const [start, end] = quietWindow(state.view) ?? [0, 0];
+      const spans = start <= end ? [[start, end], [0, 0]] : [[0, end], [start, 1440]];
+      pieces.forEach((piece, index) => {
+        const [from, to] = spans[index];
+        piece.hidden = from === to;
+        piece.style.left = `${from / 14.4}%`;
+        piece.style.right = `${100 - to / 14.4}%`;
+      });
+      const date = new Date();
+      now.style.left = `${(date.getHours() * 60 + date.getMinutes()) / 14.4}%`;
+    };
+    return control(wrap);
+  }
+
+  // A small picture of X in the theme it stands for.
+  function themePicture(theme) {
+    const picture = el("span", `xnow-theme-picture is-${theme}`);
+    picture.append(el("i"), el("i"), el("i"));
+    return picture;
+  }
+
+  const FEATURES = [
+    ["X-Now Downloader", "Photos, videos, GIFs, sound and text from any post you can see. Open it from the left panel or with Ctrl+Shift+D."],
+    ["Saving from the page", "Right-click a photo or video to save it to Downloads, X-Now."],
+    ["Image viewer", "Ctrl+click a photo to zoom and move it."],
+    ["Quiet hours", "Mutes and pauses video at night, or in hours you choose."],
+    ["While minimized", "Pauses video, mutes sound and puts the page to sleep."],
+    ["Tray menu", "Show or hide X-Now, open X's pages, refresh and zoom."],
+    ["Links", "Links that leave X open in your default browser."]
+  ];
+
+  function link(label, url) {
+    const node = el("a", "xnow-link", label);
+    node.href = url;
+    node.addEventListener("click", event => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      invoke("open_external_url", { url }).catch(() => window.open(url, "_blank", "noopener,noreferrer"));
+    });
+    return node;
+  }
+
+  function aboutNodes() {
+    const masthead = el("div", "xnow-about-mast");
+    const brand = el("img");
+    brand.src = BRAND_ICON;
+    brand.alt = "";
+    const words = el("div");
+    words.append(
+      el("p", "xnow-about-name", "X-Now"),
+      el("p", "xnow-about-version", `Version ${VERSION}`),
+      el("p", "xnow-about-line", "The X you know, with desktop superpowers.")
+    );
+    masthead.append(brand, words);
+
+    const features = el("dl", "xnow-about-features");
+    FEATURES.forEach(([name, text]) => features.append(el("dt", null, name), el("dd", null, text)));
+
+    const credit = el("p", "xnow-about-credit", "Made by ");
+    credit.append(link("Benedictus Reynaldo Hartanto (@benedictusrey)", AUTHOR), ". Free and open source under the MIT licence.");
+    const links = el("div", "xnow-about-links");
+    links.append(link("Source code", REPO), link("Release notes", `${REPO}/releases`));
+    return [masthead, features, credit, links];
+  }
+
+  function quietNodes() {
+    const custom = el("div", "xnow-row");
+    custom.setAttribute("data-quiet-custom", "");
+    const text = el("div", "xnow-row-text");
+    text.append(el("span", "xnow-row-label", "Your hours"), el("span", "xnow-row-desc", "They may run past midnight."));
+    const times = el("div", "xnow-times");
+    times.append(timeControl("quietStart", "Quiet hours start"), el("span", null, "to"), timeControl("quietEnd", "Quiet hours end"));
+    custom.append(text, times);
+    custom.sync = () => { custom.hidden = state.view?.quietMode !== "custom"; };
+    control(custom);
+    const now = el("p", "xnow-quiet-now");
+    now.setAttribute("role", "status");
+    now.sync = () => {
+      now.textContent = quietActive(state.view)
+        ? "Quiet hours are on right now. Video is muted and paused."
+        : state.view?.quietMode === "off" ? "Quiet hours are off. Video plays as usual." : "Quiet hours are not running right now.";
+    };
+    control(now);
+    return [
+      dayRuler(),
+      now,
+      row("Schedule", `Nights means ${showTime(1380)} to ${showTime(420)}.`,
+        choice("quietMode", [["off", "Off"], ["nights", "Nights"], ["custom", "Custom"]], "Quiet hours")),
+      custom
+    ];
+  }
+
+  // id, name in the list, icon, one line under the title, content, and a short
+  // value for the list, so the state of X-Now reads at a glance.
+  const SECTIONS = [
+    ["window", "Window", "window", "How X-Now sits on your desktop.", () => [
+      row("X-Now title bar", "X fills the whole window and its top edge moves it. Off brings back the Windows title bar.", switchControl("borderless", "X-Now title bar")),
+      row("Hide to tray on close", "X-Now keeps running in the tray. Off means closing quits.", switchControl("closeToTray", "Hide to tray on close")),
+      row("Keep on top", "Stays above your other windows.", switchControl("alwaysOnTop", "Keep on top")),
+      row("Start when you sign in", "Change this in the X-Now tray menu.", readOnlySwitch("launchAtLogin", "Start when you sign in"))
+    ]],
+    ["minimized", "While minimized", "minimize", "What happens when X-Now is out of sight.", () => [
+      row("Pause video", "Video stops while the window is hidden.", switchControl("pauseOnMinimize", "Pause video")),
+      row("Mute sound", "Sound returns when you open the window.", switchControl("muteOnMinimize", "Mute sound")),
+      row("Sleep the page", "Frees most of its memory. The feed waits for you.", switchControl("sleepOnMinimize", "Sleep the page"))
+    ]],
+    ["quiet", "Quiet hours", "moon", "Hours of the day when video stays silent and paused.", quietNodes,
+      view => (quietActive(view) ? "On now" : view.quietMode === "off" ? "Off" : showTime(quietWindow(view)[0]))],
+    ["media", "Media", "speaker", "How loud videos start, and how they are saved.", () => [
+      row("Feed video volume", "Videos in your feed.", rangeControl("feedVolume", 0, 100, "Feed video volume", "%")),
+      row("Opened video volume", "A video you open on its own.", rangeControl("standaloneVolume", 0, 100, "Opened video volume", "%")),
+      row("Unmute videos when X-Now is active", "Videos play with sound while X-Now is in front.", switchControl("unmuteWhenActive", "Unmute videos when X-Now is active")),
+      row("Open Cobalt when a video can't be saved", "Copies the post link and opens cobalt.tools in your browser.", switchControl("cobaltFallback", "Open Cobalt when a video can't be saved"))
+    ]],
+    ["saved", "Saved media", "folder", "Your latest saves in Downloads, X-Now.", () => [savedList()],
+      view => (view.history?.length ? String(view.history.length) : "")],
+    ["display", "Display", "display", "How X looks and moves.", () => [
+      row("Theme", "This changes X's own Display setting.",
+        choice("theme", [["light", "Light"], ["dark", "Dark"]], "Theme", { read: readXTheme, write: writeXTheme, className: "xnow-themes", draw: themePicture })),
+      row("Zoom", "The size of everything on X.", rangeControl("zoomPercent", 50, 300, "Zoom", "%")),
+      row("Motion", "System follows Windows.",
+        choice("motion", [["system", "System"], ["reduce", "Reduce"], ["full", "Full"]], "Motion")),
+      row("Focus layout", "Hides trends and promotions in the right column.", switchControl("focusLayout", "Focus layout"))
+    ], view => `${view.zoomPercent}%`],
+    ["about", "About", "about", "", aboutNodes]
+  ];
+
+  // Hallmark: app screen, X's own black, dim and light palettes from x-tools.js.
   const STYLE = `
     #xnow-settings-scrim {
       position: fixed;
       inset: 0;
       z-index: 2147483000;
-      background: rgba(0, 0, 0, 0.38);
+      background: var(--xnow-scrim);
       opacity: 0;
       pointer-events: none;
       transition: opacity 160ms var(--xnow-ease);
     }
     #xnow-settings-scrim.is-open { opacity: 1; pointer-events: auto; }
 
-
+    #xnow-settings, #xnow-settings * { box-sizing: border-box; }
     #xnow-settings {
       position: fixed;
-      top: 0;
-      bottom: 0;
-      left: var(--xnow-sheet-left, 288px);
-      width: min(400px, calc(100vw - var(--xnow-sheet-left, 288px) - 16px));
+      inset: 44px 16px 16px;
+      margin: auto;
+      max-width: 880px;
+      max-height: 620px;
       z-index: 2147483001;
-      display: flex;
-      flex-direction: column;
+      display: grid;
+      grid-template-columns: 232px minmax(0, 1fr);
+      overflow: hidden;
       background: var(--xnow-bg);
       color: var(--xnow-text);
-      border-right: 1px solid var(--xnow-border);
-      border-radius: 0 var(--xnow-radius-lg) var(--xnow-radius-lg) 0;
+      border: 1px solid var(--xnow-border);
+      border-radius: var(--xnow-radius-lg);
       box-shadow: var(--xnow-shadow);
-      font: 15px/1.35 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-      transform: translateX(-12px);
+      font: 14px/1.4 var(--xnow-font);
       opacity: 0;
       visibility: hidden;
+      transform: translateY(8px);
       transition: transform 140ms var(--xnow-ease), opacity 140ms var(--xnow-ease), visibility 0s linear 140ms;
     }
     #xnow-settings.is-open {
-      transform: none;
       opacity: 1;
       visibility: visible;
-      transition: transform 200ms var(--xnow-ease), opacity 200ms var(--xnow-ease), visibility 0s;
+      transform: none;
+      transition: transform 200ms var(--xnow-ease), opacity 160ms var(--xnow-ease), visibility 0s;
     }
+    #xnow-settings [hidden] { display: none; }
+    :where(#xnow-settings) :is(p, h2, h3, dl, dd) { margin: 0; }
+    :where(#xnow-settings) button { font: inherit; color: inherit; cursor: pointer; }
+    :where(#xnow-settings) button:disabled { cursor: default; }
 
-    .xnow-set-head {
-      display: grid;
-      grid-template-columns: auto 1fr auto;
-      column-gap: 12px;
-      align-items: center;
-      padding: 18px 20px 14px;
+    .xnow-set-side {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      padding: 16px 12px;
+      background: var(--xnow-raised);
+      border-right: 1px solid var(--xnow-border);
     }
-    .xnow-set-brand { width: 28px; height: 28px; border-radius: 8px; }
-    .xnow-set-title { margin: 0; font-size: 20px; font-weight: 700; line-height: 1.2; }
-    .xnow-set-status { grid-column: 2 / 3; margin: 2px 0 0; font-size: 13px; color: var(--xnow-sub); }
+    .xnow-set-brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 16px; }
+    .xnow-set-brand img { width: 28px; height: 28px; border-radius: var(--xnow-radius-sm); }
+    .xnow-set-title { font: 600 17px/1.2 var(--xnow-font-display); }
+    .xnow-set-tabs { display: flex; flex-direction: column; gap: 2px; }
+    .xnow-set-tab {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      height: 38px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: var(--xnow-radius-sm);
+      background: transparent;
+      text-align: left;
+      white-space: nowrap;
+      transition: background-color 120ms var(--xnow-ease);
+    }
+    .xnow-set-tab:hover { background: var(--xnow-hover); }
+    .xnow-set-tab:active { background: var(--xnow-accent-soft); }
+    .xnow-set-tab svg { width: 18px; height: 18px; flex: none; color: var(--xnow-sub); }
+    .xnow-set-tab[aria-selected="true"] { background: var(--xnow-accent-soft); font-weight: 600; }
+    .xnow-set-tab[aria-selected="true"] svg { color: var(--xnow-accent); }
+    .xnow-set-value { margin-left: auto; font-size: 12.5px; font-weight: 400; color: var(--xnow-sub); font-variant-numeric: tabular-nums; }
+    .xnow-set-status { margin-top: auto; padding: 16px 10px 0; font-size: 12.5px; color: var(--xnow-sub); }
+
+    .xnow-set-main { position: relative; min-width: 0; min-height: 0; }
+    .xnow-set-section { height: 100%; overflow-y: auto; padding: 24px 28px 28px; scrollbar-gutter: stable; }
+    .xnow-set-section h3 { font: 600 22px/1.2 var(--xnow-font-display); }
+    .xnow-set-lead { margin: 4px 48px 12px 0; color: var(--xnow-sub); }
     .xnow-set-close {
+      position: absolute;
+      top: 18px;
+      right: 20px;
+      z-index: 1;
       display: grid;
       place-items: center;
       width: 34px;
       height: 34px;
       padding: 0;
       border: 0;
-      border-radius: 9999px;
-      background: transparent;
-      color: var(--xnow-text);
-      cursor: pointer;
-      transition: background-color 120ms var(--xnow-ease), transform 120ms var(--xnow-ease);
+      border-radius: var(--xnow-radius-sm);
+      background: var(--xnow-bg);
+      transition: background-color 120ms var(--xnow-ease);
     }
-    .xnow-set-close:hover { background: var(--xnow-hover); }
-    .xnow-set-close:active { transform: scale(0.94); }
+    .xnow-set-close:hover { background: var(--xnow-raised); }
+    .xnow-set-close:active { background: var(--xnow-border); }
     .xnow-set-close svg { width: 18px; height: 18px; }
 
-    .xnow-set-body { flex: 1; overflow-y: auto; padding: 0 20px 8px; }
-    .xnow-set-section { margin-top: 20px; }
-    .xnow-set-heading { display: flex; align-items: center; gap: 10px; margin: 0 4px 10px; }
-    .xnow-set-tile {
-      display: grid;
-      place-items: center;
-      width: 28px;
-      height: 28px;
-      border-radius: var(--xnow-radius-sm);
-      background: var(--xnow-hover);
-      color: var(--xnow-text);
-      flex: 0 0 auto;
-    }
-    .xnow-set-tile svg { width: 16px; height: 16px; }
-    .xnow-set-heading h3 { margin: 0; font-size: 15px; font-weight: 600; }
-    .xnow-group { background: var(--xnow-raised); border-radius: var(--xnow-radius-lg); }
-
-    .xnow-row {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      min-height: 56px;
-      padding: 12px 16px;
-    }
-    .xnow-row + .xnow-row,
-    .xnow-saved-item + .xnow-saved-item { border-top: 1px solid var(--xnow-border); }
+    .xnow-row { display: flex; align-items: center; gap: 24px; min-height: 64px; padding: 12px 0; }
+    .xnow-row + .xnow-row, .xnow-saved-item + .xnow-saved-item { border-top: 1px solid var(--xnow-border); }
     .xnow-row-text { flex: 1; min-width: 0; }
-    .xnow-row-label { font-size: 15px; line-height: 1.3; }
-    .xnow-row-desc { margin-top: 2px; font-size: 13px; line-height: 1.35; color: var(--xnow-sub); }
-    .xnow-row.is-stacked { flex-direction: column; align-items: stretch; gap: 12px; }
+    .xnow-row-label, .xnow-row-desc { display: block; }
+    .xnow-row-label { font-size: 15px; }
+    .xnow-row-desc { margin-top: 2px; font-size: 13px; color: var(--xnow-sub); text-wrap: pretty; }
     .xnow-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     .xnow-switch {
       position: relative;
-      flex: 0 0 auto;
+      flex: none;
       width: 44px;
       height: 24px;
       padding: 0;
       border: 0;
-      border-radius: 9999px;
+      border-radius: 12px;
       background: var(--xnow-track);
-      cursor: pointer;
-      transition: background-color 150ms var(--xnow-ease), transform 120ms var(--xnow-ease);
+      transition: background-color 150ms var(--xnow-ease);
     }
-    .xnow-switch:active { transform: scale(0.96); }
+    /* The target is taller than the drawn switch. */
+    .xnow-switch::before { content: ""; position: absolute; inset: -8px; }
     .xnow-switch::after {
       content: "";
       position: absolute;
@@ -545,292 +639,294 @@
       width: 18px;
       height: 18px;
       border-radius: 50%;
-      background: var(--xnow-knob, #ffffff);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+      background: var(--xnow-knob);
       transition: transform 150ms var(--xnow-ease);
     }
     .xnow-switch[aria-checked="true"] { background: var(--xnow-accent); }
     .xnow-switch[aria-checked="true"]::after { transform: translateX(20px); }
-    .xnow-switch:disabled { opacity: 0.5; cursor: default; }
+    .xnow-switch:hover { filter: brightness(1.1); }
+    .xnow-switch:active::after { transform: scale(0.9); }
+    .xnow-switch[aria-checked="true"]:active::after { transform: translateX(20px) scale(0.9); }
+    .xnow-switch:disabled { opacity: 0.5; }
 
     .xnow-seg {
-      position: relative;
-      display: inline-flex;
-      flex: 0 0 auto;
+      display: flex;
+      flex: none;
       padding: 3px;
-      border: 1px solid var(--xnow-border);
-      border-radius: 9999px;
-    }
-    .xnow-seg-pill {
-      position: absolute;
-      top: 3px;
-      bottom: 3px;
-      left: 0;
-      width: 0;
-      border-radius: 9999px;
-      background: var(--xnow-text);
-      transition: transform 180ms var(--xnow-ease), width 180ms var(--xnow-ease);
+      gap: 2px;
+      border-radius: var(--xnow-radius-md);
+      background: var(--xnow-hover);
     }
     .xnow-seg button {
-      position: relative;
-      z-index: 1;
-      flex: 0 0 auto;
-      padding: 6px 14px;
+      height: 32px;
+      padding: 0 14px;
       border: 0;
-      border-radius: 9999px;
+      border-radius: 9px;
       background: transparent;
-      color: var(--xnow-sub);
-      font: inherit;
-      font-size: 13px;
-      cursor: pointer;
-      transition: color 120ms var(--xnow-ease);
+      transition: background-color 120ms var(--xnow-ease);
     }
-    .xnow-seg button[aria-checked="true"] { color: var(--xnow-bg); font-weight: 600; }
-    .xnow-row.is-stacked .xnow-seg { display: flex; }
-    .xnow-row.is-stacked .xnow-seg button { flex: 1 1 0; }
+    .xnow-seg button:hover { background: var(--xnow-hover); }
+    .xnow-seg button[aria-checked="true"] { background: var(--xnow-text); color: var(--xnow-bg); }
 
-    .xnow-range { display: flex; align-items: center; gap: 12px; flex: 0 0 auto; }
-    .xnow-range input[type="range"] {
+    .xnow-range { display: flex; align-items: center; gap: 12px; flex: none; }
+    .xnow-range input {
       -webkit-appearance: none;
       appearance: none;
-      width: 170px;
-      height: 4px;
-      border-radius: 2px;
-      background: linear-gradient(to right, var(--xnow-accent) var(--p, 0%), var(--xnow-track) var(--p, 0%));
-      outline: none;
-      accent-color: var(--xnow-accent);
+      width: 200px;
+      height: 24px;
+      margin: 0;
+      background: linear-gradient(to right, var(--xnow-accent) var(--p, 0%), var(--xnow-track) var(--p, 0%)) center / 100% 4px no-repeat;
+      border-radius: var(--xnow-radius-sm);
+      cursor: pointer;
     }
-    .xnow-range input[type="range"]::-webkit-slider-thumb {
+    .xnow-range input::-webkit-slider-thumb {
       -webkit-appearance: none;
       width: 18px;
       height: 18px;
+      border: 1px solid var(--xnow-border);
       border-radius: 50%;
-      background: var(--xnow-knob, #ffffff);
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
-      transition: box-shadow 120ms var(--xnow-ease);
+      background: var(--xnow-knob);
+      transition: transform 120ms var(--xnow-ease);
     }
-    .xnow-range input[type="range"]:focus-visible::-webkit-slider-thumb {
-      box-shadow: 0 0 0 4px var(--xnow-accent-soft), 0 1px 3px rgba(0, 0, 0, 0.4);
-    }
-    .xnow-row.is-stacked .xnow-range { width: 100%; }
-    .xnow-row.is-stacked .xnow-range input[type="range"] { flex: 1 1 auto; width: auto; }
-    .xnow-range-value {
-      min-width: 48px;
-      padding: 2px 8px;
-      border-radius: 9999px;
-      background: var(--xnow-hover);
-      text-align: center;
-      font-size: 13px;
-      font-variant-numeric: tabular-nums;
-      color: var(--xnow-text);
-    }
+    .xnow-range input:hover::-webkit-slider-thumb { transform: scale(1.12); }
+    .xnow-range-value { min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
 
+    .xnow-times { display: flex; align-items: center; gap: 10px; flex: none; }
     .xnow-time {
-      flex: 0 0 auto;
-      padding: 6px 10px;
+      height: 36px;
+      padding: 0 10px;
+      border: 1px solid var(--xnow-track);
+      border-radius: var(--xnow-radius-sm);
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-variant-numeric: tabular-nums;
+      color-scheme: dark;
+    }
+    html[data-xnow-theme="light"] .xnow-time { color-scheme: light; }
+
+    .xnow-day { padding: 12px 0 4px; }
+    .xnow-day-bar {
+      position: relative;
+      height: 44px;
+      border-radius: var(--xnow-radius-sm);
+      background:
+        repeating-linear-gradient(to right, var(--xnow-border) 0 1px, transparent 1px calc(100% / 24)),
+        var(--xnow-raised);
+      overflow: hidden;
+    }
+    .xnow-day-quiet { position: absolute; top: 0; bottom: 0; background: var(--xnow-accent-fill); }
+    .xnow-day-now { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--xnow-text); }
+    .xnow-day-hours { display: flex; justify-content: space-between; margin-top: 6px; font-size: 12.5px; color: var(--xnow-sub); font-variant-numeric: tabular-nums; }
+    .xnow-quiet-now { padding: 8px 0 12px; border-bottom: 1px solid var(--xnow-border); }
+
+    .xnow-themes { display: flex; gap: 12px; flex: none; }
+    .xnow-themes button {
+      display: grid;
+      gap: 6px;
+      justify-items: center;
+      padding: 4px 4px 6px;
+      border: 2px solid transparent;
+      border-radius: var(--xnow-radius-md);
+      background: transparent;
+      transition: background-color 120ms var(--xnow-ease);
+    }
+    .xnow-themes button:hover { background: var(--xnow-hover); }
+    .xnow-themes button[aria-checked="true"] { border-color: var(--xnow-accent); }
+    .xnow-theme-picture {
+      display: grid;
+      grid-template-columns: 14px 1fr 20px;
+      gap: 5px;
+      width: 112px;
+      height: 64px;
+      padding: 7px;
+      border-radius: var(--xnow-radius-sm);
+      border: 1px solid var(--xnow-border);
+    }
+    .xnow-theme-picture i { border-radius: 3px; }
+    .xnow-theme-picture.is-light { background: var(--xnow-paper-light); }
+    .xnow-theme-picture.is-light i { background: var(--xnow-paper-light-mark); }
+    .xnow-theme-picture.is-dark { background: var(--xnow-paper-dark); }
+    .xnow-theme-picture.is-dark i { background: var(--xnow-paper-dark-mark); }
+
+    .xnow-pill {
+      flex: none;
+      height: 34px;
+      padding: 0 12px;
       border: 1px solid var(--xnow-border);
       border-radius: var(--xnow-radius-sm);
       background: transparent;
-      color: var(--xnow-text);
-      font: inherit;
-      color-scheme: inherit;
-    }
-
-    .xnow-pill {
-      flex: 0 0 auto;
-      padding: 5px 12px;
-      border: 1px solid var(--xnow-border);
-      border-radius: 9999px;
-      background: transparent;
-      color: var(--xnow-text);
-      font: inherit;
-      font-size: 13px;
-      cursor: pointer;
-      transition: background-color 120ms var(--xnow-ease), transform 120ms var(--xnow-ease);
+      transition: background-color 120ms var(--xnow-ease);
     }
     .xnow-pill:hover { background: var(--xnow-hover); }
-    .xnow-pill:active { transform: scale(0.96); }
+    .xnow-pill:active { background: var(--xnow-accent-soft); }
+    .xnow-saved-item { display: flex; align-items: center; gap: 16px; min-height: 60px; padding: 10px 0; }
+    .xnow-empty { padding: 20px 0; color: var(--xnow-sub); }
 
-    .xnow-saved { max-height: 240px; overflow-y: auto; }
-    .xnow-saved-item {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      min-height: 56px;
-      padding: 10px 16px;
+    #xnow-settings-about h3 { position: absolute; clip-path: inset(50%); }
+    .xnow-about-mast { display: flex; align-items: center; gap: 20px; padding: 4px 48px 24px 0; }
+    .xnow-about-mast img { width: 88px; height: 88px; border-radius: 20px; }
+    .xnow-about-name { font: 700 32px/1.1 var(--xnow-font-display); letter-spacing: -0.02em; }
+    .xnow-about-version { margin-top: 4px; color: var(--xnow-sub); font-variant-numeric: tabular-nums; }
+    .xnow-about-line { margin-top: 8px; font-size: 15px; }
+    .xnow-about-features { display: grid; grid-template-columns: 168px minmax(0, 1fr); border-top: 1px solid var(--xnow-border); }
+    .xnow-about-features dt, .xnow-about-features dd { padding: 10px 0; border-bottom: 1px solid var(--xnow-border); }
+    .xnow-about-features dt { padding-right: 16px; font-weight: 600; }
+    .xnow-about-features dd { color: var(--xnow-sub); }
+    .xnow-about-credit { padding-top: 20px; }
+    .xnow-about-links { display: flex; gap: 20px; padding-top: 8px; }
+    .xnow-link { color: var(--xnow-accent); text-decoration: none; border-radius: 4px; }
+    .xnow-link:hover { text-decoration: underline; }
+    .xnow-link:active { opacity: 0.7; }
+
+    /* A narrow window, or a high zoom: the list becomes a strip on top. */
+    @media (max-width: 760px) {
+      #xnow-settings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); max-height: none; }
+      .xnow-set-side { padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--xnow-border); }
+      .xnow-set-brand, .xnow-set-status, .xnow-set-value { display: none; }
+      .xnow-set-tabs { flex-direction: row; overflow-x: auto; scrollbar-width: none; }
+      .xnow-set-section { padding: 18px 18px 24px; }
+      .xnow-row { flex-wrap: wrap; gap: 12px; }
+      .xnow-row-text { flex-basis: 200px; }
+      .xnow-about-features { grid-template-columns: minmax(0, 1fr); }
+      .xnow-about-features dt { padding-bottom: 0; border-bottom: 0; }
+      .xnow-about-features dd { padding-top: 2px; }
     }
-    .xnow-empty { margin: 0; padding: 14px 16px; font-size: 13px; color: var(--xnow-sub); }
-    .xnow-set-foot {
-      padding: 14px 20px 18px;
-      border-top: 1px solid var(--xnow-border);
-      font-size: 13px;
-      color: var(--xnow-sub);
-    }
 
-    /* The sheet's own display rules would otherwise override the hidden attribute. */
-    #xnow-settings [hidden] { display: none !important; }
+    /* Focus layout: hides the trend and promo cards in the right column. X's cards
+       are <aside> (promos) and <section> (trends) inside the sidebar column. The
+       search box is neither, so it stays. */
+    html[data-xnow-focus] [data-testid="sidebarColumn"] :is(section, aside) { display: none; }
 
-    /* Focus layout: hides the trend and promo cards in the right column. The live
-       probe found X's cards as <aside> (promos) and <section> (trends) inside
-       the sidebar column. The search box is neither, so it stays. */
-    html.xnow-focus-layout [data-testid="sidebarColumn"] :is(section, aside) { display: none !important; }
-
-    /* One rule for reduced motion: the Settings choice, or the OS preference
-       when the choice is System (applyToPage sets the attribute). */
-    html[data-xnow-motion="reduce"] #xnow-settings,
-    html[data-xnow-motion="reduce"] #xnow-settings-scrim,
-    html[data-xnow-motion="reduce"] .xnow-switch,
-    html[data-xnow-motion="reduce"] .xnow-switch::after,
-    html[data-xnow-motion="reduce"] .xnow-seg-pill,
-    html[data-xnow-motion="reduce"] .xnow-pill,
-    html[data-xnow-motion="reduce"] .xnow-set-close {
-      transition: none !important;
-      transform: none !important;
-    }
+    /* applyToPage resolves "System" to this attribute, so one rule is enough. */
+    html[data-xnow-motion="reduce"] :is(#xnow-settings, #xnow-settings-scrim),
+    html[data-xnow-motion="reduce"] #xnow-settings *,
+    html[data-xnow-motion="reduce"] #xnow-settings *::after { transition: none; }
     @media (prefers-reduced-motion: reduce) {
-      html:not([data-xnow-motion="full"]) #xnow-settings,
-      html:not([data-xnow-motion="full"]) #xnow-settings-scrim,
-      html:not([data-xnow-motion="full"]) .xnow-switch,
-      html:not([data-xnow-motion="full"]) .xnow-switch::after,
-      html:not([data-xnow-motion="full"]) .xnow-seg-pill,
-      html:not([data-xnow-motion="full"]) .xnow-pill,
-      html:not([data-xnow-motion="full"]) .xnow-set-close {
-        transition: none;
-      }
+      html:not([data-xnow-motion="full"]) :is(#xnow-settings, #xnow-settings-scrim) { transition: none; }
     }
   `;
 
   let scrim = null;
   let sheet = null;
-  let body = null;
   let status = null;
+  const tabs = new Map();
 
   function statusLine(view) {
-    const tray = view.closeToTray ? "Closing hides to tray." : "Closing quits X-Now.";
-    let quiet;
-    if (quietActive(view)) quiet = "Quiet hours are active now.";
-    else if (view.quietMode === "off") quiet = "Quiet hours are off.";
-    else {
-      const [start] = quietWindow(view);
-      const pad = n => String(n).padStart(2, "0");
-      quiet = `Quiet hours start at ${pad(Math.floor(start / 60))}:${pad(start % 60)}.`;
-    }
-    return `${tray} ${quiet}`;
+    return view.closeToTray ? "Closing hides to tray." : "Closing quits X-Now.";
   }
 
   function render() {
+    if (!sheet) return;
     controls.forEach(node => node.sync?.());
     if (!state.view) return;
-    const customRow = body?.querySelector("[data-quiet-custom]");
-    if (customRow) customRow.hidden = state.view.quietMode !== "custom";
-    const quietStatus = body?.querySelector("[data-quiet-status]");
-    if (quietStatus) {
-      quietStatus.textContent = quietActive(state.view)
-        ? "Active now. Video is muted and paused."
-        : state.view.quietMode === "off"
-          ? "Off. Videos play as usual."
-          : "Not active right now.";
-    }
-    if (status) status.textContent = statusLine(state.view);
+    status.textContent = `${statusLine(state.view)} Changes save as you make them.`;
+    tabs.forEach(({ value, read }) => { if (read) value.textContent = read(state.view); });
+  }
+
+  function select(id) {
+    state.section = tabs.has(id) ? id : "window";
+    tabs.forEach(({ tab, panel }, key) => {
+      const on = key === state.section;
+      tab.setAttribute("aria-selected", String(on));
+      tab.tabIndex = on ? 0 : -1;
+      panel.hidden = !on;
+    });
   }
 
   function build() {
-    const style = document.createElement("style");
-    style.textContent = STYLE;
-    (document.head || document.documentElement).appendChild(style);
-
     scrim = el("div");
     scrim.id = "xnow-settings-scrim";
     scrim.addEventListener("click", close);
 
-    sheet = el("section");
+    sheet = el("section", "xnow-ui");
     sheet.id = "xnow-settings";
-    sheet.className = "xnow-ui";
     sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
     sheet.setAttribute("aria-labelledby", "xnow-settings-title");
 
-    const head = el("div", "xnow-set-head");
-    const brand = el("img", "xnow-set-brand");
-    brand.src = BRAND_ICON;
-    brand.alt = "";
-    const title = el("h2", "xnow-set-title", "Settings");
+    const side = el("div", "xnow-set-side");
+    const brand = el("div", "xnow-set-brand");
+    const mark = el("img");
+    mark.src = BRAND_ICON;
+    mark.alt = "";
+    const title = el("h2", "xnow-set-title", "X-Now settings");
     title.id = "xnow-settings-title";
+    brand.append(mark, title);
     status = el("p", "xnow-set-status");
+    const list = el("div", "xnow-set-tabs");
+    list.setAttribute("role", "tablist");
+    list.setAttribute("aria-label", "Sections");
+    side.append(brand, list, status);
+
+    const main = el("div", "xnow-set-main");
     const closeButton = el("button", "xnow-set-close");
     closeButton.type = "button";
     closeButton.setAttribute("aria-label", "Close settings");
     closeButton.append(icon("close"));
     closeButton.addEventListener("click", close);
-    head.append(brand, title, closeButton, status);
 
-    body = el("div", "xnow-set-body");
-    const customRow = el("div", "xnow-row is-stacked");
-    customRow.setAttribute("data-quiet-custom", "");
-    const times = el("div", "xnow-range");
-    times.append(
-      timeControl("quietStart", "Quiet hours start"),
-      el("span", "xnow-range-value", "to"),
-      timeControl("quietEnd", "Quiet hours end")
-    );
-    customRow.append(el("div", "xnow-row-text", "Start and end"), times);
-    customRow.hidden = true;
+    SECTIONS.forEach(([id, name, glyph, lead, content, read]) => {
+      const tab = el("button", "xnow-set-tab");
+      tab.type = "button";
+      tab.id = `xnow-settings-tab-${id}`;
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-controls", `xnow-settings-${id}`);
+      const value = el("span", "xnow-set-value");
+      tab.append(icon(glyph), name, value);
+      tab.addEventListener("click", () => select(id));
+      list.append(tab);
 
-    const quietStatus = el("p", "xnow-empty");
-    quietStatus.setAttribute("data-quiet-status", "");
+      const panel = el("div", "xnow-set-section");
+      panel.id = `xnow-settings-${id}`;
+      panel.setAttribute("role", "tabpanel");
+      panel.setAttribute("aria-labelledby", tab.id);
+      panel.append(el("h3", null, name));
+      if (lead) panel.append(el("p", "xnow-set-lead", lead));
+      panel.append(...content());
+      main.append(panel);
+      tabs.set(id, { tab, panel, value, read });
+    });
+    list.addEventListener("keydown", event => {
+      const ids = Array.from(tabs.keys());
+      const at = ids.indexOf(state.section);
+      const next = {
+        ArrowDown: at + 1, ArrowRight: at + 1, ArrowUp: at - 1, ArrowLeft: at - 1, Home: 0, End: ids.length - 1
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      select(ids[(next + ids.length) % ids.length]);
+      tabs.get(state.section).tab.focus();
+    });
 
-    body.append(
-      section("Window", "window", [
-        row("Hide to tray on close", "Keep running in the tray. Off means closing quits.", switchControl("closeToTray", "Hide to tray on close")),
-        row("Keep on top", "Stay above other windows.", switchControl("alwaysOnTop", "Keep on top")),
-        row("Start when you sign in", "Set this from the X-Now tray menu.", readOnlySwitch("launchAtLogin", "Start when you sign in")),
-      ]),
-      section("While minimized", "minimize", [
-        row("Pause video", "Stop video while the window is hidden.", switchControl("pauseOnMinimize", "Pause video")),
-        row("Mute sound", "Silence X-Now while hidden. Sound returns when you open it.", switchControl("muteOnMinimize", "Mute sound")),
-        row("Sleep the page", "Frees most of the page's memory. The feed waits until you return.", switchControl("sleepOnMinimize", "Sleep the page")),
-      ]),
-      section("Quiet hours", "moon", [
-        row("Schedule", "Mute and pause video during these hours.", segmented("quietMode", [["off", "Off"], ["nights", "Nights"], ["custom", "Custom"]], "Quiet hours"), true),
-        customRow,
-        quietStatus,
-      ]),
-      section("Media", "speaker", [
-        row("Feed video volume", "For videos in your feed.", rangeControl("feedVolume", 0, 100, "Feed video volume", "%"), true),
-        row("Opened video volume", "For a video opened on its own.", rangeControl("standaloneVolume", 0, 100, "Opened video volume", "%"), true),
-        row("Unmute videos when X-Now is active", "Feed and opened videos play with sound while X-Now is in front.", switchControl("unmuteWhenActive", "Unmute videos when X-Now is active")),
-        row("Open Cobalt when a video can't be saved", "Copies the post link and opens Cobalt to save it.", switchControl("cobaltFallback", "Open Cobalt when a video can't be saved")),
-      ]),
-      section("Saved media", "folder", [savedList()]),
-      section("Display", "sun", [
-        row("Zoom", "Page zoom for X.", rangeControl("zoomPercent", 50, 300, "Zoom", "%"), true),
-        row("Theme", "Same as X's Display setting. Applies at once.",
-          segmented("theme", [["light", "Light"], ["dark", "Dark"]], "Theme", { read: readXTheme, write: writeXTheme }), true),
-        row("Motion", "Follow Windows, always reduce, or always animate.", segmented("motion", [["system", "System"], ["reduce", "Reduce"], ["full", "Full"]], "Motion"), true),
-        row("Focus layout", "Hide trends and promo cards in the right column.", switchControl("focusLayout", "Focus layout")),
-      ]),
-    );
-    const foot = el("div", "xnow-set-foot", "Changes save as you make them.");
-    sheet.append(head, body, foot);
+    main.append(closeButton);
+    // The style travels with the window when X rebuilds its page.
+    sheet.append(el("style", null, STYLE), side, main);
+    select(state.section);
     document.body.append(scrim, sheet);
   }
 
-  function open() {
+  function open(section) {
     if (!sheet) build();
-    if (state.open) return;
+    else if (!sheet.isConnected) document.body.append(scrim, sheet);
+    select(section || state.section);
+    const { tab } = tabs.get(state.section);
+    if (state.open) return tab.focus({ preventScroll: true });
     state.lastFocus = document.activeElement;
-    // x-rail.js keeps --xnow-sheet-left on X's panel edge, so the sheet tracks the panel.
     state.open = true;
     scrim.classList.add("is-open");
     sheet.classList.add("is-open");
     window.dispatchEvent(new CustomEvent("xnow:settings-open", { detail: { open: true } }));
     render();
     loadSettings(0);
-    sheet.querySelector(".xnow-set-close")?.focus({ preventScroll: true });
+    state.releaseFocus = trapFocus(sheet);
+    tab.focus({ preventScroll: true });
   }
 
   function close() {
     if (!state.open) return;
     state.open = false;
+    state.releaseFocus();
     scrim.classList.remove("is-open");
     sheet.classList.remove("is-open");
     window.dispatchEvent(new CustomEvent("xnow:settings-open", { detail: { open: false } }));
@@ -845,44 +941,23 @@
     writes = writes.then(() => loadSettings(0, writeSeq));
   };
 
-  // Escape closes the sheet. Tab stays inside it while it is open.
+  // Capture phase, so X's own shortcuts behind the window do not see the key.
   document.addEventListener("keydown", event => {
-    if (!state.open) return;
-    if (event.key === "Escape") {
-      close();
-      return;
-    }
-    if (event.key !== "Tab") return;
-    const stops = Array.from(sheet.querySelectorAll("button, input"))
-      .filter(node => !node.disabled && node.tabIndex >= 0 && node.offsetParent !== null);
-    if (!stops.length) return;
-    const first = stops[0];
-    const last = stops[stops.length - 1];
-    if (!sheet.contains(document.activeElement)) {
-      event.preventDefault();
-      first.focus();
-    } else if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  });
-
-  function start() {
-    build();
-    loadSettings();
-  }
+    if (!state.open || event.key !== "Escape") return;
+    event.stopPropagation();
+    close();
+  }, true);
 
   // Same rule as x-rail.js: a failure here must not stop the other page scripts.
-  function safeStart() {
+  function start() {
     try {
-      start();
+      build();
+      loadSettings();
     } catch (error) {
       console.error("[X-Now] settings did not start:", error);
     }
   }
-  if (document.body) safeStart();
-  else document.addEventListener("DOMContentLoaded", safeStart, { once: true });
+  if (document.body) start();
+  else document.addEventListener("DOMContentLoaded", start, { once: true });
 })();
+

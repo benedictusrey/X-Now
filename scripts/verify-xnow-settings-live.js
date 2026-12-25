@@ -56,7 +56,7 @@ async function waitForCdp(ms) {
 
 function killApp() {
   spawnSync('taskkill', ['/IM', 'X-Now.exe', '/F']);
-  spawnSync('taskkill', ['/IM', 'X-Now_v2.5.0.exe', '/F']);
+  spawnSync('taskkill', ['/IM', 'X-Now_v2.7.0.exe', '/F']);
 }
 
 (async () => {
@@ -108,10 +108,10 @@ function killApp() {
     };
     const isOpen = () => page.evaluate(() => Boolean(document.getElementById('xnow-settings')?.classList.contains('is-open')));
     const railPlaced = () => page.evaluate(() => Boolean(document.querySelector('.xnow-rail-tools.is-placed')));
-    async function openSettings() {
-      if (await isOpen()) return;
-      if (await railPlaced()) await page.locator('.xnow-rail-brand-btn').click();
-      else await page.evaluate(() => window.__xnowOpenSettings());
+    // Each section of Settings is a tab, so a check names the one it needs.
+    async function openSettings(section = 'window') {
+      if (!(await isOpen()) && await railPlaced()) await page.locator('.xnow-rail-brand-btn').click();
+      await page.evaluate(id => window.__xnowOpenSettings(id), section);
       await waitFor(isOpen, 3000);
       await sleep(260);
     }
@@ -165,13 +165,12 @@ function killApp() {
         firstGlyph: box(nav && nav.querySelector('a svg')),
         sheet: box(sheet),
         sheetOpen: Boolean(sheet && sheet.classList.contains('is-open')),
-        edgeVar: document.documentElement.style.getPropertyValue('--xnow-sheet-left'),
       };
     });
 
     // ── media: volumes and hide behaviour follow their Settings ───────────
     await group('media', async () => {
-      await openSettings();
+      await openSettings('media');
       await setSlider('Feed video volume', 37);
       await waitSetting('feedVolume', 37);
       await setSlider('Opened video volume', 61);
@@ -194,6 +193,7 @@ function killApp() {
       check('media', 'an opened video takes the Opened video volume setting (61%)', Math.abs(volumes.opened - 0.61) < 0.01, volumes);
 
       // Pause and mute follow their switches, whichever path hides the window.
+      await openSettings('minimized');
       check('media', 'Pause video starts on for these checks', await setOn('Pause video', 'pauseOnMinimize'));
       await switchBy('Pause video').click();
       await waitSetting('pauseOnMinimize', false);
@@ -219,6 +219,7 @@ function killApp() {
       check('media', 'with Mute sound off, hiding leaves the video unmuted', mute.muted === false, mute);
       await switchBy('Mute sound').click();
       check('media', 'Mute sound is back on', await waitSetting('muteOnMinimize', true));
+      await openSettings('media');
       await setSlider('Feed video volume', 20);
       check('media', 'Feed video volume is back to 20%', await waitSetting('feedVolume', 20));
       await setSlider('Opened video volume', 50);
@@ -260,8 +261,9 @@ function killApp() {
         pick('.xnow-row-label', 'row label', 'text'),
         pick('.xnow-row-desc', 'row description', 'text'),
         pick('.xnow-seg button[aria-checked="false"]', 'unselected option', 'text'),
-        pick('.xnow-set-status', 'header status', 'text'),
-        pick('.xnow-set-heading h3', 'section heading', 'text'),
+        pick('.xnow-set-status', 'status line', 'text'),
+        pick('.xnow-set-tab[aria-selected="true"]', 'open section', 'text'),
+        pick('.xnow-seg button[aria-checked="true"]', 'selected option', 'text'),
         pick('.xnow-switch[aria-checked="false"]', 'off switch track', 'ui'),
         pick('.xnow-switch[aria-checked="true"]', 'on switch track', 'ui'),
       ];
@@ -297,11 +299,13 @@ function killApp() {
     await group('sheet', async () => {
       await openSettings();
       const s = await snapshot();
-      check('sheet', 'sheet has six sections', (await page.locator('.xnow-set-section').count()) === 6);
-      check('sheet', 'every section has an icon tile', (await page.locator('.xnow-set-tile svg').count()) === 6);
-      check('sheet', 'sheet starts at the panel edge (nav right + 8)',
-        s.nav && s.sheet && Math.abs(s.sheet.l - (s.nav.r + 8)) <= 1,
-        { sheetLeft: s.sheet?.l, edge: s.nav && s.nav.r + 8, edgeVar: s.edgeVar });
+      check('sheet', 'Settings has seven sections, each with an icon', (await page.locator('.xnow-set-tab > svg').count()) === 7);
+      // X reserves room for its scrollbar, so the centre may be half of that off.
+      check('sheet', 'Settings is centred in the window',
+        s.sheet && Math.abs(s.sheet.l - (s.vw - s.sheet.r)) <= 18, { sheet: s.sheet, vw: s.vw });
+      await openSettings('about');
+      check('sheet', 'About names the author and the version',
+        /Version \d+\.\d+\.\d+[\s\S]*Benedictus Reynaldo Hartanto/.test(await page.locator('#xnow-settings-about').innerText()));
 
       await page.locator('.xnow-set-close').click();
       await waitFor(async () => !(await isOpen()), 3000);
@@ -329,26 +333,27 @@ function killApp() {
 
     // ── switches: every toggle writes its own key and reflects it ──────────
     await group('switches', async () => {
-      await openSettings();
       const SWITCHES = [
-        ['closeToTray', 'Hide to tray on close'],
-        ['alwaysOnTop', 'Keep on top'],
-        ['pauseOnMinimize', 'Pause video'],
-        ['muteOnMinimize', 'Mute sound'],
-        ['sleepOnMinimize', 'Sleep the page'],
-        ['cobaltFallback', "Open Cobalt when a video can't be saved"],
-        ['focusLayout', 'Focus layout'],
-        ['unmuteWhenActive', 'Unmute videos when X-Now is active'],
+        ['borderless', 'X-Now title bar', 'window'],
+        ['closeToTray', 'Hide to tray on close', 'window'],
+        ['alwaysOnTop', 'Keep on top', 'window'],
+        ['pauseOnMinimize', 'Pause video', 'minimized'],
+        ['muteOnMinimize', 'Mute sound', 'minimized'],
+        ['sleepOnMinimize', 'Sleep the page', 'minimized'],
+        ['cobaltFallback', "Open Cobalt when a video can't be saved", 'media'],
+        ['focusLayout', 'Focus layout', 'display'],
+        ['unmuteWhenActive', 'Unmute videos when X-Now is active', 'media'],
       ];
-      for (const [key, label] of SWITCHES) {
+      for (const [key, label, section] of SWITCHES) {
+        await openSettings(section);
         const before = readSettings()[key];
         await switchBy(label).click();
         check('switches', `${label}: a click saves ${key}`, await waitSetting(key, !before), { before, after: readSettings()[key] });
         check('switches', `${label}: the switch shows the saved value`,
           (await switchBy(label).getAttribute('aria-checked')) === String(!before));
         if (key === 'focusLayout') {
-          check('switches', 'Focus layout toggles the page class',
-            await page.evaluate(v => document.documentElement.classList.contains('xnow-focus-layout') === v, !before));
+          check('switches', 'Focus layout marks the page',
+            await page.evaluate(v => document.documentElement.hasAttribute('data-xnow-focus') === v, !before));
         }
         if (key === 'closeToTray') {
           check('switches', 'the status line follows Hide to tray',
@@ -357,6 +362,7 @@ function killApp() {
         await switchBy(label).click();
         check('switches', `${label}: a second click restores ${key}`, await waitSetting(key, before));
       }
+      await openSettings('window');
       const launch = switchBy('Start when you sign in');
       check('switches', '"Start when you sign in" is read-only', await launch.isDisabled());
       const launchBefore = await launch.getAttribute('aria-checked');
@@ -368,17 +374,16 @@ function killApp() {
 
     // ── segmented controls: click and arrow keys ───────────────────────────
     await group('segments', async () => {
-      await openSettings();
+      await openSettings('quiet');
       for (const [value, text] of [['nights', 'Nights'], ['custom', 'Custom'], ['off', 'Off']]) {
         await segBy('Quiet hours', text).click();
         check('segments', `Quiet hours: ${text} saves quietMode=${value}`, await waitSetting('quietMode', value));
         check('segments', `Quiet hours: ${text} marks its option selected`,
           (await segBy('Quiet hours', text).getAttribute('aria-checked')) === 'true');
-        check('segments', `Quiet hours: ${text} moves the selection pill`,
-          (await page.locator('[role="radiogroup"][aria-label="Quiet hours"] .xnow-seg-pill').evaluate(el => el.style.transform)) !== '');
         check('segments', `Quiet hours: ${text} shows the custom times only for Custom`,
           (await page.locator('[data-quiet-custom]').isVisible()) === (value === 'custom'));
       }
+      await openSettings('display');
       for (const [value, text] of [['reduce', 'Reduce'], ['full', 'Full'], ['system', 'System']]) {
         await segBy('Motion', text).click();
         check('segments', `Motion: ${text} saves motion=${value}`, await waitSetting('motion', value));
@@ -400,11 +405,8 @@ function killApp() {
     // The Theme row drives X's own Display setting in-page. Each choice is checked in
     // place, and six switches in a row must all keep the same document. The suite ends
     // on Dark, the user's own setting.
-    const aboutSource = () => fs.readFileSync(path.join(ROOT, 'frontend', 'x-about.js'), 'utf8')
-      .replace(/__ICON_DATA_URI__/g, 'data:image/png;base64,AAAA')
-      .replace(/__VERSION__/g, '2.5.0');
     await group('theme', async () => {
-      await openSettings();
+      await openSettings('display');
       // A switch must happen in place: the document keeps the same marker, X's
       // background changes, and the panel stays open.
       const chooseTheme = async (label, body) => {
@@ -448,14 +450,6 @@ function killApp() {
           if (row.missing) continue;
           check('theme', `${label}: ${row.label} contrast`, row.ratio >= row.needs, `${row.ratio}:1 (needs ${row.needs})`);
         }
-        await page.evaluate(aboutSource());
-        const card = await page.evaluate(() => {
-          const c = document.querySelector('#__xnow_about > div');
-          return c ? getComputedStyle(c).backgroundColor : null;
-        });
-        const aboutWanted = palette === 'light' ? 'rgb(247, 249, 249)' : 'rgb(22, 24, 28)';
-        check('theme', `${label}: the About card uses the ${palette} surface`, card === aboutWanted, { card, aboutWanted });
-        await page.evaluate(() => { if (window.__xnowAboutClose) window.__xnowAboutClose(); });
       };
       await themed('light', 'Light', '0', 'rgb(255, 255, 255)', 'light');
       await themed('dark', 'Dark', '2', 'rgb(0, 0, 0)', 'black');
@@ -467,7 +461,7 @@ function killApp() {
 
     // ── sliders: keyboard and readout ──────────────────────────────────────
     await group('sliders', async () => {
-      await openSettings();
+      await openSettings('media');
       for (const [key, label] of [['feedVolume', 'Feed video volume'], ['standaloneVolume', 'Opened video volume']]) {
         const before = readSettings()[key];
         await sliderBy(label).focus();
@@ -487,7 +481,7 @@ function killApp() {
 
     // ── Quiet hours: time fields, invalid input, enforcement ───────────────
     await group('quiet', async () => {
-      await openSettings();
+      await openSettings('quiet');
       await segBy('Quiet hours', 'Custom').click();
       await waitSetting('quietMode', 'custom');
       const start = timeBy('Quiet hours start');
@@ -512,7 +506,7 @@ function killApp() {
       await end.press('Tab');
       await waitSetting('quietEnd', 1438);
       check('quiet', 'status says quiet hours are active now',
-        (await page.locator('[data-quiet-status]').textContent()).includes('Active now'));
+        (await page.locator('.xnow-quiet-now').textContent()).includes('on right now'));
       const guard = await page.evaluate(() => {
         const video = document.createElement('video');
         document.body.appendChild(video);
@@ -530,7 +524,7 @@ function killApp() {
 
     // ── saved media: the list, and Show in folder ──────────────────────────
     await group('history', async () => {
-      await openSettings();
+      await openSettings('saved');
       const row = page.locator('.xnow-saved-item').first();
       check('history', 'the seeded saved item is listed', (await page.locator('.xnow-saved-item').count()) === 1);
       check('history', 'the row names the file', (await row.locator('.xnow-row-label').textContent()) === 'seed-image.jpg');
@@ -583,7 +577,7 @@ function killApp() {
       await closeWithEscape();
     });
 
-    // ── zoom: the rail and sheet stay with X's panel at every zoom ─────────
+    // ── zoom: the the rail stays with X's panel at every zoom ────────────
     await group('zoom', async () => {
       for (const zoom of ZOOM_STEPS) {
         await openSettings();
@@ -593,10 +587,8 @@ function killApp() {
         const s = await snapshot();
         await page.screenshot({ path: path.join(out, `zoom-${zoom}-open.png`) });
         const wide = Boolean(s.nav && s.nav.w >= 120);
-        check('zoom', `${zoom}%: the sheet follows the panel edge while open`,
-          s.nav && s.sheet && Math.abs(s.sheet.l - (s.nav.r + 8)) <= 1,
-          { sheetLeft: s.sheet?.l, edge: s.nav && s.nav.r + 8, edgeVar: s.edgeVar, navWidth: s.nav?.w });
-        check('zoom', `${zoom}%: the sheet fits the window`, s.sheet && s.sheet.r <= s.vw + 1, { right: s.sheet?.r, vw: s.vw });
+        check('zoom', `${zoom}%: Settings fits the window`,
+          s.sheet && s.sheet.l >= 0 && s.sheet.r <= s.vw + 1 && s.sheet.b <= s.vh + 1, { sheet: s.sheet, vw: s.vw, vh: s.vh });
         if (wide) {
           check('zoom', `${zoom}%: the rail is placed beside the logo`, s.railPlaced, s.rail);
           check('zoom', `${zoom}%: the rail stays inside the panel`,
@@ -620,12 +612,6 @@ function killApp() {
         check('zoom', `${zoom}%: the pair keeps its placement after Settings closes`,
           closed.railPlaced === s.railPlaced && Math.abs(closed.rail.l - s.rail.l) < 1 && Math.abs(closed.rail.t - s.rail.t) < 1,
           { openPlaced: s.railPlaced, closedPlaced: closed.railPlaced, open: s.rail, closed: closed.rail });
-        await openSettings();
-        const reopened = await snapshot();
-        check('zoom', `${zoom}%: reopening puts the sheet at the panel edge`,
-          reopened.nav && reopened.sheet && Math.abs(reopened.sheet.l - (reopened.nav.r + 8)) <= 1,
-          { sheetLeft: reopened.sheet?.l, edge: reopened.nav && reopened.nav.r + 8 });
-        await closeWithEscape();
       }
       await openSettings();
       await setSlider('Zoom', 100);

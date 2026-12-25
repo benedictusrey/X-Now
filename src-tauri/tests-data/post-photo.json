@@ -1,0 +1,100 @@
+{
+ "data": {
+  "tweet_result_by_rest_id": {
+   "result": {
+    "__isTweetResult": "Tweet",
+    "__typename": "Tweet",
+    "cashtag_attachments": [],
+    "content_disclosure": {
+     "__typename": "ContentDisclosure",
+     "ai_generated_disclosure": {
+      "can_edit": true,
+      "has_ai_generated_media": false
+     }
+    },
+    "core": {
+     "user_results": {
+      "id": "VXNlclJlc3VsdHM6MTEzNDgyODI=",
+      "result": {
+       "__typename": "User",
+       "core": {
+        "name": "NASA",
+        "screen_name": "NASA"
+       },
+       "id": "VXNlcjoxMTM0ODI4Mg==",
+       "parody_commentary_fan_label": "None",
+       "profile_image_shape": "Square",
+       "rest_id": "11348282",
+       "super_follow_eligible": false
+      }
+     }
+    },
+    "details": {
+     "cashtag_entities": [],
+     "created_at_ms": 1798149600000,
+     "display_text_range": [
+      0,
+      239
+     ],
+     "full_text": "‘Tis the day before Christmas, and we’re reminding you again—only a few weeks remain to send your name to Titan!\n\nSign up by Jan. 15 to join over 700,000 other names flying to Saturn’s largest moon aboard Dragonfly: https://t.co/np4wWMsLgf https://t.co/9eIjfFRGFZ",
+     "hashtag_entities": [],
+     "smarttags": []
+    },
+    "id": "VHdlZXQ6MjEzNjIyMDM3MzIzODY0NTE2OA==",
+    "legacy": {
+     "entities": {
+      "media": [
+       {
+        "expanded_url": "https://x.com/NASA/status/2136220373238645168/photo/1"
+       }
+      ],
+      "urls": [
+       {
+        "expanded_url": "https://go.nasa.gov/3XFyRcp"
+       }
+      ]
+     },
+     "lang": "en",
+     "possibly_sensitive": false
+    },
+    "media_entities2": [
+     {
+      "__typename": "ApiMediaEntity",
+      "expanded_url": "https://x.com/NASA/status/2136220373238645168/photo/1",
+      "ext_alt_text": "A poster-style graphic of the Dragonfly rotorcraft with a reddish-orange background. Text on the graphic reads, \"Fly your name to another world!\" and, \"Destination: Titan.\"",
+      "ext_media_availability": {
+       "status": "Available"
+      },
+      "ext_playlists": [],
+      "features": {},
+      "id_str": "2135886616199626752",
+      "indices": [
+       240,
+       263
+      ],
+      "media_url_https": "https://pbs.twimg.com/media/HaQxj58XAAAlZ8R.jpg",
+      "original_info": {
+       "height": 4501,
+       "width": 8000
+      },
+      "type": "photo"
+     }
+    ],
+    "mention_entities": [],
+    "rest_id": "2136220373238645168",
+    "url_entities": [
+     {
+      "__typename": "UrlsEntity",
+      "display_url": "go.nasa.gov/3XFyRcp",
+      "expanded_url": "https://go.nasa.gov/3XFyRcp",
+      "indices": [
+       216,
+       239
+      ],
+      "url": "https://t.co/np4wWMsLgf"
+     }
+    ]
+   }
+  }
+ }
+}

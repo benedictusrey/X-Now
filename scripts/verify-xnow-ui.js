@@ -12,10 +12,11 @@ const { JSDOM } = require('jsdom');
 
 const ROOT = path.join(__dirname, '..');
 const BRAND = 'data:image/png;base64,AAAA';
-const SCRIPT = ['x-tools.js', 'x-rail.js', 'x-settings.js']
+const SCRIPT = ['x-frame.js', 'x-tools.js', 'x-rail.js', 'x-settings.js']
   .map(name => fs.readFileSync(path.join(ROOT, 'frontend', name), 'utf8'))
   .join('\n')
-  .replace('__XNOW_BRAND_ICON__', BRAND);
+  .replaceAll('__XNOW_BRAND_ICON__', BRAND)
+  .replace('__XNOW_VERSION__', '2.7.0');
 
 let passed = 0;
 let failed = 0;
@@ -29,7 +30,7 @@ const DEFAULTS = {
   closeToTray: true, alwaysOnTop: false, pauseOnMinimize: true, muteOnMinimize: true,
   sleepOnMinimize: true, feedVolume: 20, standaloneVolume: 50, cobaltFallback: true,
   zoomPercent: 100, motion: 'system', quietMode: 'off', quietStart: 1380, quietEnd: 420,
-  focusLayout: false, unmuteWhenActive: true, history: [], launchAtLogin: false, theme: 'match'
+  focusLayout: false, unmuteWhenActive: true, history: [], launchAtLogin: false, borderless: true
 };
 
 // X's left panel in the centred 1920 layout: the logo sits above the nav, and the
@@ -56,7 +57,7 @@ function addNav(document, rect = NAV) {
   return nav;
 }
 
-function makeDom(url, { trustedTypes = false, withNav = true, setup } = {}) {
+function makeDom(url, { trustedTypes = false, withNav = true, setup, slowSettings = false } = {}) {
   const dom = new JSDOM(
     `<!DOCTYPE html><html><head></head><body>
        <header>${withNav ? '<a href="/home" id="logo"><svg></svg></a>' : ''}</header>
@@ -77,7 +78,9 @@ function makeDom(url, { trustedTypes = false, withNav = true, setup } = {}) {
     core: {
       invoke: async (command, args) => {
         calls.push({ command, args });
-        if (command === 'get_settings') return { ...settings };
+        if (command === 'get_settings') return slowSettings ? new Promise(() => {}) : { ...settings };
+        if (command === 'window_control') return args.action === 'toggle_maximize';
+        if (command === 'open_external_url') return undefined;
         if (command === 'update_settings') {
           settings = { ...settings, ...args.patch };
           return { ...settings };
@@ -120,7 +123,7 @@ async function main() {
   // Logo top 60 + (36 - 36) / 2 = 60
   assert(tools?.style.top === '60px', `rail is centred on the logo (top ${tools?.style.top})`);
   assert(tools?.classList.contains('is-placed') === true, 'rail is revealed once placed');
-  assert(window.__xnowRailEdge() === 588, 'rail edge comes from the nav (580 + 8)');
+
   const brandBtn = document.querySelector('[aria-label="X-Now settings"]');
   const dlBtn = document.querySelector('[aria-label="X-Now Downloader"]');
   const refreshBtn = document.querySelector('[aria-label="Refresh feed"]');
@@ -135,8 +138,7 @@ async function main() {
   window.dispatchEvent(new window.Event('resize'));
   await tick(60);
   assert(tools.style.left === '516px', `rail follows the nav on resize (left ${tools.style.left})`);
-  assert(document.documentElement.style.getPropertyValue('--xnow-sheet-left') === '648px',
-    'the sheet edge variable follows the nav on resize');
+
 
   // After a zoom change X moves its columns for a few frames, then holds still.
   // The rail must end on the nav's final position, not the first one.
@@ -188,16 +190,23 @@ async function main() {
   assert(window.__xnowQuietActive({ quietMode: 'custom', quietStart: 600, quietEnd: 600 }, at(10, 0)) === false,
     'equal start and end means no window');
 
-  // ── Settings sheet: opens from the panel edge, six sections, switch write-through ─
+  // ── Settings: one window, seven sections (About is the last), switch write-through ─
   await tick(20);
   window.__xnowOpenSettings();
   const sheet = document.getElementById('xnow-settings');
   assert(!!sheet && sheet.classList.contains('is-open'), 'settings sheet opens');
   assert(sheet.getAttribute('role') === 'dialog', 'sheet is a labelled dialog');
-  assert(document.documentElement.style.getPropertyValue('--xnow-sheet-left') === '648px',
-    'sheet opens from the panel edge (nav right 640 + 8)');
-  assert(sheet.querySelectorAll('.xnow-set-section').length === 6, 'sheet has six sections');
-  assert(sheet.querySelectorAll('.xnow-set-tile svg').length === 6, 'every section has an icon tile');
+  assert(sheet.getAttribute('aria-modal') === 'true', 'the settings window is modal');
+  assert(sheet.querySelectorAll('[role="tabpanel"]').length === 7, 'settings has seven sections');
+  assert(sheet.querySelectorAll('[role="tab"] svg').length === 7, 'every section has an icon');
+  assert(sheet.querySelectorAll('[role="tabpanel"]:not([hidden])').length === 1, 'one section shows at a time');
+  const tab = name => Array.from(sheet.querySelectorAll('[role="tab"]')).find(node => node.textContent.startsWith(name));
+  tab('Window').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  assert(tab('While minimized').getAttribute('aria-selected') === 'true' && document.activeElement === tab('While minimized'),
+    'arrow keys move between sections');
+  tab('Display').click();
+  assert(document.getElementById('xnow-settings-display').hidden === false, 'a click opens its section');
+  assert(tab('Display').textContent.includes('100%'), 'the list shows the current zoom');
   assert(/Closing hides to tray/.test(sheet.querySelector('.xnow-set-status')?.textContent || ''),
     'status line describes the close behaviour');
 
@@ -223,7 +232,7 @@ async function main() {
   const focus = document.querySelector('[aria-label="Focus layout"]');
   focus.click();
   await tick(20);
-  assert(document.documentElement.classList.contains('xnow-focus-layout'), 'Focus layout toggles the page class');
+  assert(document.documentElement.hasAttribute('data-xnow-focus'), 'Focus layout toggles the page class');
   const unmute = document.querySelector('[aria-label="Unmute videos when X-Now is active"]');
   assert(unmute && unmute.getAttribute('aria-checked') === 'true', 'Unmute videos when X-Now is active is on by default');
   window.__xnowCloseSettings();
@@ -299,7 +308,7 @@ async function main() {
     }
   });
   await tick(20);
-  assert(decoy.window.__xnowRailEdge() === 588, 'a link on the right does not set the rail edge');
+  assert(decoy.document.querySelector('.xnow-rail-tools').style.left === '456px', 'a link on the right does not move the buttons');
   assert(decoy.document.querySelector('.xnow-rail-tools').style.top === '60px',
     'a link on the right does not set the rail height');
 
@@ -308,7 +317,7 @@ async function main() {
   await tick(20);
   trap.window.__xnowOpenSettings();
   await tick(20);
-  const stops = Array.from(trap.document.querySelectorAll('#xnow-settings button, #xnow-settings input'))
+  const stops = Array.from(trap.document.querySelectorAll('#xnow-settings button, #xnow-settings input, #xnow-settings a[href]'))
     .filter(node => !node.disabled && node.tabIndex >= 0 && node.offsetParent !== null);
   stops[stops.length - 1].focus();
   trap.document.dispatchEvent(new trap.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
@@ -433,32 +442,98 @@ async function main() {
   await tick(60);
   assert(lateTools?.style.left === '176px', `buttons follow a re-rendered nav (left ${lateTools?.style.left})`);
 
-  // ── Safety net: X's nav never appears, so the buttons show after 4 s ──────
-  const safety = makeDom('https://x.com/home', { withNav: false });
-  await tick(100);
-  assert(!safety.document.querySelector('.xnow-rail-tools'), 'safety net waits before showing');
-  await tick(4000);
-  const fallback = safety.document.querySelector('.xnow-rail-tools');
-  assert(fallback?.style.top === '14px' && fallback?.style.left === '72px', 'safety net uses the fixed spot');
-  assert(fallback?.classList.contains('is-placed') === true, 'safety-net buttons are revealed');
+  // ── Sign-in pages have no nav: no buttons cover them, however long they stay ──
+  late.document.querySelector('nav[aria-label="Primary"]').remove();
+  await tick(60);
+  assert(lateTools.classList.contains('is-placed') === false, 'the buttons leave with X\'s nav (signed out)');
+  const signIn = makeDom('https://x.com/i/flow/login', { withNav: false });
+  await tick(4200);
+  assert(!signIn.document.querySelector('.xnow-rail-tools'), 'no buttons on the sign-in page');
 
-  // ── About: a modal dialog with live status and the feature list; Escape closes it ──
+  // ── X in another language: the Home tab identifies the nav, not its label ──
+  const german = makeDom('https://x.com/home', {
+    setup(doc) {
+      const nav = doc.querySelector('nav');
+      nav.setAttribute('aria-label', 'Hauptnavigation');
+      nav.querySelector('a').setAttribute('data-testid', 'AppTabBar_Home_Link');
+    }
+  });
+  await tick(20);
+  assert(german.document.querySelector('.xnow-rail-tools')?.classList.contains('is-placed'), 'buttons show when X is not in English');
+
+  // ── X's own nav scrolled out of a short window takes the buttons with it ──
+  setRect(german.document.getElementById('logo'), { ...LOGO, top: -60, bottom: -24 });
+  german.document.querySelector('header').dispatchEvent(new german.window.Event('scroll'));
+  assert(!german.document.querySelector('.xnow-rail-tools').classList.contains('is-placed'), 'buttons hide when the logo scrolls away');
+
+  // ── Window buttons: borderless frame, drag area and double click ─────────
+  {
+    const frame = makeDom('https://x.com/home');
+    await tick(30);
+    const names = Array.from(frame.document.querySelectorAll('.xnow-frame button')).map(node => node.getAttribute('aria-label'));
+    assert(names.join() === 'Minimize,Maximize window,Close', `three window buttons in order (${names})`);
+    assert(frame.document.documentElement.hasAttribute('data-xnow-borderless'), 'the borderless frame is on by default');
+    const sent = () => frame.calls.filter(c => c.command === 'window_control').map(c => c.args.action);
+    frame.document.querySelector('.xnow-frame-maximize').click();
+    await tick(10);
+    assert(sent().includes('toggle_maximize'), 'maximize reaches the native window');
+    assert(frame.document.querySelector('.xnow-frame-maximize').getAttribute('aria-label') === 'Restore window', 'and then offers Restore');
+    Object.defineProperty(frame.document.documentElement, 'clientWidth', { value: 1200 });
+    const press = (target, y, detail = 1) => target.dispatchEvent(new frame.window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX: 500, clientY: y, detail }));
+    const drags = () => sent().filter(action => action === 'drag').length;
+    press(frame.document.querySelector('main'), 12);
+    assert(drags() === 1, 'the empty top edge moves the window');
+    press(frame.document.querySelector('main'), 200);
+    press(frame.document.querySelector('nav a'), 12);
+    press(frame.document.querySelector('main'), 1);
+    assert(drags() === 1, 'the page body, X\'s links and the resize edge do not');
+    // X rebuilds its page while it starts: unknown nodes go, and <html> loses its class.
+    frame.window.__xnowSettings.focusLayout = true;
+    frame.document.querySelector('.xnow-frame').remove();
+    frame.document.documentElement.removeAttribute('data-xnow-borderless');
+    frame.document.documentElement.removeAttribute('data-xnow-focus');
+    await tick(20);
+    assert(frame.document.querySelectorAll('.xnow-frame button').length === 3
+      && frame.document.documentElement.hasAttribute('data-xnow-borderless'), 'the window buttons survive X rebuilding its page');
+    assert(frame.document.documentElement.hasAttribute('data-xnow-focus'), 'and so does the calm layout');
+    frame.window.__xnowSetFrame(false);
+    press(frame.document.querySelector('main'), 12);
+    assert(drags() === 1, 'nothing drags when Windows draws the title bar');
+  }
+
+  // ── Before the saved settings arrive, no control may write a default ──────
+  const slow = makeDom('https://x.com/home', { slowSettings: true });
+  await tick(20);
+  slow.window.__xnowOpenSettings();
+  {
+    // The same rebuild must not take away a Settings window the user has just opened.
+    const sheetNode = slow.document.getElementById('xnow-settings');
+    sheetNode.remove();
+    slow.window.dispatchEvent(new slow.window.CustomEvent('xnow:page-rebuilt'));
+    assert(sheetNode.isConnected && sheetNode.querySelector('style'), 'open Settings survives X rebuilding its page');
+    slow.window.__xnowOpenSettings('about');
+    assert(slow.document.activeElement.id === 'xnow-settings-tab-about', 'opening another section moves the focus to it');
+  }
+  slow.document.querySelector('[aria-label="Hide to tray on close"]').click();
+  await tick(20);
+  assert(!slow.calls.some(c => c.command === 'update_settings'), 'a click before the settings load saves nothing');
+
+  // ── About: the last section, with the version, the features and the author ──
   {
     const about = makeDom('https://x.com/home');
     await tick(20);
-    const aboutJs = fs.readFileSync(path.join(ROOT, 'frontend', 'x-about.js'), 'utf8')
-      .replace(/__VERSION__/g, '2.5.0')
-      .replace(/__ICON_DATA_URI__/g, BRAND);
-    about.window.__xnowSettings = { ...DEFAULTS, quietMode: 'nights', zoomPercent: 150, focusLayout: true };
-    about.window.eval(aboutJs);
-    const dialog = about.document.querySelector('#__xnow_about [role="dialog"]');
-    assert(!!dialog && dialog.getAttribute('aria-modal') === 'true', 'About opens as a modal dialog');
-    const values = Array.from(about.document.querySelectorAll('.xnow-about-tile-value')).map(node => node.textContent);
-    assert(values.includes('150%') && values.includes('On'), `About shows live zoom and focus layout (${values.join(', ')})`);
-    assert(about.document.querySelector('.xnow-about-version')?.textContent === 'v2.5.0', 'About shows the version');
-    assert(about.document.querySelectorAll('.xnow-about-feature').length === 6, 'About lists the six features');
+    about.window.__xnowOpenSettings('about');
+    const panel = about.document.getElementById('xnow-settings-about');
+    assert(panel.hidden === false, 'the tray opens About directly');
+    assert(panel.textContent.includes('Version 2.7.0'), 'About shows the version');
+    assert(panel.querySelectorAll('dt').length === 7, 'About lists what X-Now adds');
+    assert(panel.textContent.includes('Benedictus Reynaldo Hartanto (@benedictusrey)') && panel.textContent.includes('MIT licence'),
+      'About credits the author and names the licence');
+    panel.querySelector('a[href="https://github.com/benedictusrey/X-Now/releases"]').click();
+    await tick(10);
+    assert(about.calls.some(c => c.command === 'open_external_url'), 'About links open in the default browser');
     about.document.dispatchEvent(new about.window.KeyboardEvent('keydown', { key: 'Escape' }));
-    assert(!about.document.getElementById('__xnow_about'), 'Escape closes About');
+    assert(!about.document.getElementById('xnow-settings').classList.contains('is-open'), 'Escape closes About');
   }
 
   // ── Init-script timing: scripts run before the document exists ───────────

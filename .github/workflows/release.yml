@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag, e.g. v2.6.0. Must equal the version in all four manifests.'
+        description: 'Release tag, e.g. v2.7.0. Must equal the version in all four manifests.'
         required: true
-        default: 'v2.6.0'
+        default: 'v2.7.0'
         type: string
       publish_release:
         description: 'Create a DRAFT GitHub Release with the verified assets'

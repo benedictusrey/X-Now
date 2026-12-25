@@ -2,9 +2,12 @@
 // X-Now — High-performance desktop client for X (https://github.com/benedictusrey/X-Now)
 // Licensed under the MIT License.
 
-use std::error::Error;
+use std::{
+    error::Error,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
-use base64::Engine;
 use tauri::{
     menu::{
         CheckMenuItemBuilder, IconMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder,
@@ -92,6 +95,8 @@ fn build_menu(app: &AppHandle) -> Result<(Menu<Wry>, TrayChecks), Box<dyn Error>
     let close_to_tray =
         CheckMenuItemBuilder::with_id("set_close_to_tray", "Hide to tray on close").build(app)?;
     let always_top = CheckMenuItemBuilder::with_id("always_top", "Keep on top").build(app)?;
+    let borderless =
+        CheckMenuItemBuilder::with_id("set_borderless", "X-Now title bar").build(app)?;
     let autostart =
         CheckMenuItemBuilder::with_id("autostart", "Start when you sign in").build(app)?;
     let pause = CheckMenuItemBuilder::with_id("set_pause", "Pause video").build(app)?;
@@ -118,6 +123,7 @@ fn build_menu(app: &AppHandle) -> Result<(Menu<Wry>, TrayChecks), Box<dyn Error>
         .item(&sep_settings_a)
         .item(&close_to_tray)
         .item(&always_top)
+        .item(&borderless)
         .item(&autostart)
         .item(&sep_settings_b)
         .item(&minimized)
@@ -127,6 +133,7 @@ fn build_menu(app: &AppHandle) -> Result<(Menu<Wry>, TrayChecks), Box<dyn Error>
     let checks = TrayChecks {
         close_to_tray,
         always_top,
+        borderless,
         autostart,
         pause,
         mute,
@@ -248,6 +255,7 @@ fn build_menu(app: &AppHandle) -> Result<(Menu<Wry>, TrayChecks), Box<dyn Error>
 pub(crate) struct TrayChecks {
     close_to_tray: tauri::menu::CheckMenuItem<Wry>,
     always_top: tauri::menu::CheckMenuItem<Wry>,
+    borderless: tauri::menu::CheckMenuItem<Wry>,
     autostart: tauri::menu::CheckMenuItem<Wry>,
     pause: tauri::menu::CheckMenuItem<Wry>,
     mute: tauri::menu::CheckMenuItem<Wry>,
@@ -267,6 +275,7 @@ pub(crate) fn sync_checks(app: &AppHandle) {
     let s = settings::get();
     let _ = checks.close_to_tray.set_checked(s.close_to_tray);
     let _ = checks.always_top.set_checked(s.always_on_top);
+    let _ = checks.borderless.set_checked(s.borderless);
     let _ = checks
         .autostart
         .set_checked(app.autolaunch().is_enabled().unwrap_or(false));
@@ -285,13 +294,13 @@ pub(crate) fn sync_checks(app: &AppHandle) {
         .set_checked(s.quiet_mode == settings::QuietMode::Custom);
 }
 
-/// Shows the window and opens the in-page Settings panel.
-fn show_settings(app: &AppHandle) {
+/// Shows the window and opens the in-page panel at one of its sections.
+fn show_settings(app: &AppHandle, section: &str) {
     if let Some(window) = active_x(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        let _ = window.eval("if (window.__xnowOpenSettings) window.__xnowOpenSettings();");
+        crate::bring_to_front(&window);
+        let _ = window.eval(&format!(
+            "if (window.__xnowOpenSettings) window.__xnowOpenSettings('{section}');"
+        ));
     }
 }
 
@@ -320,14 +329,6 @@ fn open_saved_folder(app: &AppHandle) {
     }
 }
 
-/// In-page About overlay for the X window — the TikTok-Now pattern:
-/// a seamless card rendered INSIDE the page (no separate window hop). The
-/// `__VERSION__` placeholder is replaced with the real package version and
-/// `__ICON_DATA_URI__` with the brand icon embedded as a base64 data URI
-/// (no asset-protocol calls — the overlay runs on the remote x.com page).
-/// The About dialog. Its placeholders (version, icon) are filled in by show_about.
-const ABOUT_JS: &str = include_str!("../../frontend/x-about.js");
-
 fn launch_x_in_background(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
@@ -345,38 +346,46 @@ fn active_x(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 // `apply_settings_change`. It uses the webview engine's zoom, which scales every
 // layer consistently; the old `document.body.style.zoom` hack did not.
 
-/// The restore-vs-hide rule used by both the Show/Hide menu item and a tray
-/// icon click. A minimized window is still "visible" per Win32 — so restore
-/// it whenever it is minimized, hidden, or merely unfocused (the user clicked
-/// the tray expecting the app to come to the front). Only hide when it is
-/// visible AND focused (true toggle); pause first so nothing keeps playing.
-fn toggle_show_hide(app: &AppHandle) {
-    if let Some(window) = active_x(app) {
-        let minimized = window.is_minimized().unwrap_or(false);
-        let visible = window.is_visible().unwrap_or(false);
-        let focused = window.is_focused().unwrap_or(false);
-        if minimized || !visible || !focused {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-            // Wake the (idle-aware) watchdog so the resume media pass runs NOW.
-            crate::wake_watchdog();
-        } else {
-            let _ = window.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
-            let _ = window.hide();
-            crate::wake_watchdog();
-        }
-    } else {
+/// When the X window last lost focus. Clicking the tray icon takes the focus
+/// before the click arrives, so "is it focused" is always false by then.
+static FOCUS_LOST: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(crate) fn note_focus_lost() {
+    *FOCUS_LOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// A tray icon click hides the window only if it was in front until that click;
+/// a window behind others comes forward instead.
+fn was_in_front(focused: bool, focus_lost_ago: Option<Duration>) -> bool {
+    focused || focus_lost_ago.is_some_and(|ago| ago < Duration::from_millis(400))
+}
+
+/// `from_icon` is a click on the tray icon; the menu item toggles on visibility
+/// alone, because opening the menu takes the focus long before the choice.
+fn toggle_show_hide(app: &AppHandle, from_icon: bool) {
+    let Some(window) = active_x(app) else {
         launch_x_in_background(app);
+        return;
+    };
+    let on_screen = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+    let lost = *FOCUS_LOST.lock().unwrap_or_else(|e| e.into_inner());
+    let in_front = was_in_front(
+        window.is_focused().unwrap_or(false),
+        lost.map(|at| at.elapsed()),
+    );
+    if on_screen && (in_front || !from_icon) {
+        // Pause first so nothing keeps playing.
+        let _ = window.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
+        let _ = window.hide();
+        crate::wake_watchdog();
+    } else {
+        crate::bring_to_front(&window);
     }
 }
 
 fn navigate(app: &AppHandle, path: &str) {
     if let Some(window) = active_x(app) {
-        // show() alone does not restore a minimized window.
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        crate::bring_to_front(&window);
         // In-page route (no document reload); a full load only if the page helper is missing.
         let _ = window.eval(&format!(
             "window.__xnowNavigate ? window.__xnowNavigate('{path}') : (window.location.href = 'https://x.com{path}');"
@@ -388,33 +397,12 @@ fn navigate_to_profile(app: &AppHandle) {
     // X's own profile tab link carries the signed-in handle; when it is not
     // present (signed out), fall back to the Home feed.
     if let Some(window) = active_x(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        crate::bring_to_front(&window);
         let _ = window.eval(
             r#"var a = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
                var path = a ? new URL(a.href).pathname : '/home';
                window.__xnowNavigate ? window.__xnowNavigate(path) : (window.location.href = 'https://x.com' + path);"#,
         );
-    }
-}
-
-fn show_about(app: &AppHandle) {
-    if let Some(window) = active_x(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        // Embed the brand icon as a data URI so the overlay works on the
-        // remote x.com page (no asset-protocol / mixed-content issues on any
-        // platform). The 512x512 master (icon.png) keeps the 84px render
-        // sharp and adds ~0.5 MB to the binary — negligible.
-        let icon_b64 = base64::engine::general_purpose::STANDARD
-            .encode(include_bytes!("../../icons/icon.png"));
-        let icon_data_uri = format!("data:image/png;base64,{}", icon_b64);
-        let about_js = ABOUT_JS
-            .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
-            .replace("__ICON_DATA_URI__", &icon_data_uri);
-        let _ = window.eval(&about_js);
     }
 }
 
@@ -443,10 +431,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
                 ..
             } = event
             {
-                // Same restore-vs-hide rule as the Show/Hide menu item:
-                // minimized OR hidden OR unfocused -> restore to the front;
-                // visible AND focused -> hide to the tray (pause first).
-                toggle_show_hide(&tray.app_handle());
+                toggle_show_hide(tray.app_handle(), true);
             }
         })
         .build(app)?;
@@ -458,7 +443,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
 /// menu and (previously) the page-side box menu shared one implementation.
 pub(crate) fn run_action(app: &AppHandle, action: &str) {
     match action {
-        "show_hide" => toggle_show_hide(app),
+        "show_hide" => toggle_show_hide(app, false),
         "x_home" => navigate(app, "/home"),
         "x_explore" => navigate(app, "/explore"),
         "x_notif" => navigate(app, "/notifications"),
@@ -473,10 +458,9 @@ pub(crate) fn run_action(app: &AppHandle, action: &str) {
                 );
             }
         }
-        "open_settings" => show_settings(app),
+        "open_settings" => show_settings(app, "window"),
         "open_downloader" => {
-            if let Err(error) =
-                crate::open_downloader_window_internal(app, None, None, None, None, None)
+            if let Err(error) = crate::open_downloader_window_internal(app, None, None, None, None)
             {
                 eprintln!("[X-Now] Could not open X-Now Downloader: {error}");
             }
@@ -507,6 +491,9 @@ pub(crate) fn run_action(app: &AppHandle, action: &str) {
         }
         "always_top" => {
             crate::change_settings(app, |s| s.always_on_top = !s.always_on_top);
+        }
+        "set_borderless" => {
+            crate::change_settings(app, |s| s.borderless = !s.borderless);
         }
         "set_close_to_tray" => {
             crate::change_settings(app, |s| s.close_to_tray = !s.close_to_tray);
@@ -578,10 +565,23 @@ pub(crate) fn run_action(app: &AppHandle, action: &str) {
                 eprintln!("[X-Now] Failed to open the Cobalt setup guide: {error}");
             }
         }
-        "about" => show_about(app),
+        "about" => show_settings(app, "about"),
         // app.exit runs RunEvent::Exit (audio cleanup, profile flush); a raw
         // process::exit skipped both.
         "quit" => app.exit(0),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tray_click_counts_the_focus_it_just_took() {
+        assert!(was_in_front(true, None));
+        assert!(was_in_front(false, Some(Duration::from_millis(120))));
+        assert!(!was_in_front(false, Some(Duration::from_secs(5))));
+        assert!(!was_in_front(false, None));
     }
 }

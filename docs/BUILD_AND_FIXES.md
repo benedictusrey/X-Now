@@ -12,7 +12,7 @@
 
 1. **Sync icons before ANY build**: `src-tauri/icons/` must be byte-identical to root `icons/`. The release workflow does this every build; local builds must too (see §4). Skipping this shipped stale icons once already.
 2. **Never bypass `build.rs`**: it (a) watches the bundle icons so icon changes recompile the Windows resource, and (b) registers the app commands in the ACL manifest — without the manifest, Tauri silently rejects every `invoke` from `https://x.com` and ALL media saving dies.
-3. **Run the full verification chain** (§5) after every change: `cargo test --lib`, `node --check frontend/x-tools.js`, `scripts/verify-xnow-helpers.js` (94 assertions), `scripts/verify-xnow-ui.js` (80). All must be green before bundling.
+3. **Run the full verification chain** (§5) after every change: `cargo test --lib`, `node --check frontend/x-tools.js`, `scripts/verify-xnow-helpers.js` (104 assertions), `scripts/verify-xnow-ui.js` (98), `scripts/verify-xnow-downloader.js` (52). All must be green before bundling.
 4. **Never hardcode the webview background color again**: it must stay theme-adaptive (`XNOWBG` protocol, §3.2). A pinned color is what turned the old white flash into a black flash.
 5. **Keep the launch-arg toggles orthogonal and order-independent** (`--no-occlusion-fix`, `--no-gpu-video-overlays-fix`, `--webview-default`, `--webview-args`, `--webview-diagnostics`). They are the supported way to bisect rendering regressions — do not remove or reorder their resolution logic in `resolve_launch_config()`.
 
@@ -40,8 +40,8 @@ X-Now/                          ← repository root (main checkout)
 │       ├── audio.rs            ← Windows Core Audio session mute decisions (decide())
 │       └── webview_sleep.rs    ← WebView2 page sleep while hidden (Windows)
 ├── scripts/
-│   ├── verify-xnow-helpers.js  ← jsdom harness: 94 assertions over x-tools.js contracts
-│   ├── verify-xnow-ui.js       ← jsdom harness: 80 assertions over the UI and Settings sheet
+│   ├── verify-xnow-helpers.js  ← jsdom harness: 104 assertions over x-tools.js contracts
+│   ├── verify-xnow-ui.js       ← jsdom harness: 98 assertions over the UI and Settings sheet
 │   ├── verify-xnow-settings-live.js ← live CDP suite: 172 checks on the built exe (Windows)
 │   ├── xnow-flash-smoke-test.js← Playwright/CDP scroll-flash measurement on the REAL exe
 │   └── diagnostics/            ← one-off probes (not run by npm scripts)
@@ -146,7 +146,7 @@ After 2.2/2.3/2.5 the user STILL saw occasional shocking flashes while scrolling
 ```bash
 cd src-tauri
 
-# 0) unit tests FIRST — 41 must pass
+# 0) unit tests FIRST — 72 must pass
 cargo test --lib
 
 # 1) sync icons root → bundle (rule 1) and verify byte-for-byte
@@ -183,18 +183,18 @@ The published `dist/X-Now_v2.5.0.exe` **must be replaced** with the newly verifi
 
 ## 4. Verification & testing
 
-### 4.1 Rust unit tests (41)
+### 4.1 Rust unit tests (72)
 
 ```bash
 cd src-tauri && cargo test --lib
 ```
 Covers `resolve_launch_config` (every flag + precedence + combination), `remove_feature`, `parse_css_color_to_native` (rgb/hex/bare `r,g,b`), and regression cases. `cargo check` must also be clean.
 
-### 4.2 JS contract harness (94 assertions, jsdom)
+### 4.2 JS contract harness (104 assertions, jsdom)
 
 ```bash
 npm install          # one-time; installs the pinned devDependencies (jsdom 30, playwright-core)
-npm run test:js      # 94 assertions
+npm run test:js      # 104 assertions
 ```
 (The harness requires jsdom ≥ 25: it dispatches `PointerEvent`, which jsdom 24 lacks.)
 Asserts the page-side contracts Rust relies on: `__onWindowHidden` / `__resumeIfNeeded` idempotency, pause/resume/mute behavior, theme reporter payload format (`XNOWBG:r,g,b`), saving bridges. **If you change `x-tools.js` and these fail, Rust behavior will break too** — the two sides are coupled by string contracts.

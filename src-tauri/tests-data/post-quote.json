@@ -1,0 +1,236 @@
+{
+ "data": {
+  "tweet_result_by_rest_id": {
+   "result": {
+    "__isTweetResult": "Tweet",
+    "__typename": "Tweet",
+    "cashtag_attachments": [],
+    "core": {
+     "user_results": {
+      "id": "VXNlclJlc3VsdHM6NzgzMjE0",
+      "result": {
+       "__typename": "User",
+       "core": {
+        "name": "X",
+        "screen_name": "X"
+       },
+       "id": "VXNlcjo3ODMyMTQ=",
+       "parody_commentary_fan_label": "None",
+       "profile_image_shape": "Square",
+       "rest_id": "783214",
+       "super_follow_eligible": false
+      }
+     }
+    },
+    "details": {
+     "cashtag_entities": [],
+     "created_at_ms": 1797982415000,
+     "display_text_range": [
+      0,
+      33
+     ],
+     "full_text": "holy grail spotted in south texas",
+     "hashtag_entities": [],
+     "smarttags": []
+    },
+    "id": "VHdlZXQ6MjEzNTUxOTE0OTc3NDUzMjg3MA==",
+    "legacy": {
+     "entities": {},
+     "lang": "en",
+     "quoted_status_permalink": {
+      "expanded": "https://twitter.com/i/status/2135491927021932996"
+     }
+    },
+    "media_entities2": [],
+    "mention_entities": [],
+    "quoted_tweet_results": {
+     "__typename": "TweetResults",
+     "id": "VHdlZXRSZXN1bHRzOjIxMzU0OTE5MjcwMjE5MzI5OTY=",
+     "rest_id": "2135491927021932996",
+     "result": {
+      "__isTweetResult": "Tweet",
+      "__typename": "Tweet",
+      "cashtag_attachments": [],
+      "core": {
+       "user_results": {
+        "id": "VXNlclJlc3VsdHM6MzQ3NDMyNTE=",
+        "result": {
+         "__typename": "User",
+         "core": {
+          "name": "SpaceX",
+          "screen_name": "SpaceX"
+         },
+         "id": "VXNlcjozNDc0MzI1MQ==",
+         "parody_commentary_fan_label": "None",
+         "profile_image_shape": "Square",
+         "rest_id": "34743251",
+         "super_follow_eligible": false
+        }
+       }
+      },
+      "details": {
+       "cashtag_entities": [],
+       "created_at_ms": 1797975925000,
+       "display_text_range": [
+        0,
+        233
+       ],
+       "full_text": "Humanity now has a fully reusable rocket.\n \nStarship Flight 16 marked the first time that an orbital rocket has been recovered in its entirety, the fundamental breakthrough needed to make life multiplanetary → https://t.co/nMgQ5gtfUi https://t.co/GisEzMkHH4",
+       "hashtag_entities": [],
+       "smarttags": []
+      },
+      "id": "VHdlZXQ6MjEzNTQ5MTkyNzAyMTkzMjk5Ng==",
+      "legacy": {
+       "entities": {
+        "media": [
+         {
+          "expanded_url": "https://x.com/SpaceX/status/2135491927021932996/video/1"
+         },
+         {
+          "expanded_url": "https://x.com/SpaceX/status/2135491927021932996/video/2"
+         }
+        ],
+        "urls": [
+         {
+          "expanded_url": "https://spacex.com/launches/starship-flight-16"
+         }
+        ]
+       },
+       "lang": "en",
+       "possibly_sensitive": false
+      },
+      "media_entities2": [
+       {
+        "__typename": "ApiMediaEntity",
+        "additional_media_info": {
+         "monetizable": false
+        },
+        "expanded_url": "https://x.com/SpaceX/status/2135491927021932996/video/1",
+        "ext_media_availability": {
+         "status": "Available"
+        },
+        "ext_playlists": [],
+        "id_str": "2135491390318530560",
+        "indices": [
+         234,
+         257
+        ],
+        "media_url_https": "https://pbs.twimg.com/amplify_video_thumb/2135491390318530560/img/8FZPyB40_UowhdYM.jpg",
+        "original_info": {
+         "height": 2160,
+         "width": 3840
+        },
+        "type": "video",
+        "video_info": {
+         "duration_millis": 19185,
+         "variants": [
+          {
+           "content_type": "application/x-mpegURL",
+           "url": "https://video.twimg.com/amplify_video/2135491390318530560/pl/14DJSu1qa7TYXkF0.m3u8?tag=29&v=cfc"
+          },
+          {
+           "bitrate": 256000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491390318530560/vid/avc1/480x270/JYL4b1WLb8uNkUxV.mp4?tag=29"
+          },
+          {
+           "bitrate": 832000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491390318530560/vid/avc1/640x360/Gii1YN6PU-5RBh20.mp4?tag=29"
+          },
+          {
+           "bitrate": 2176000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491390318530560/vid/avc1/1280x720/cSTOdceunPdp19xa.mp4?tag=29"
+          },
+          {
+           "bitrate": 10368000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491390318530560/vid/avc1/1920x1080/hNYBcbp6MglwyslS.mp4?tag=29"
+          },
+          {
+           "bitrate": 25128000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491390318530560/vid/avc1/3840x2160/6bQ8RkBVxO288t0i.mp4?tag=29"
+          }
+         ]
+        }
+       },
+       {
+        "__typename": "ApiMediaEntity",
+        "additional_media_info": {
+         "monetizable": false
+        },
+        "expanded_url": "https://x.com/SpaceX/status/2135491927021932996/video/2",
+        "ext_media_availability": {
+         "status": "Available"
+        },
+        "ext_playlists": [],
+        "id_str": "2135491462829576192",
+        "indices": [
+         234,
+         257
+        ],
+        "media_url_https": "https://pbs.twimg.com/amplify_video_thumb/2135491462829576192/img/k-AuZyJcRc6H43O5.jpg",
+        "original_info": {
+         "height": 2160,
+         "width": 3840
+        },
+        "type": "video",
+        "video_info": {
+         "duration_millis": 24040,
+         "variants": [
+          {
+           "content_type": "application/x-mpegURL",
+           "url": "https://video.twimg.com/amplify_video/2135491462829576192/pl/4zB7taiRxB8uSmL3.m3u8?tag=29&v=cfc"
+          },
+          {
+           "bitrate": 256000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491462829576192/vid/avc1/480x270/QtEsKZXJvAldeTAH.mp4?tag=29"
+          },
+          {
+           "bitrate": 832000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491462829576192/vid/avc1/640x360/WtlvAzZL_qkJHG2x.mp4?tag=29"
+          },
+          {
+           "bitrate": 2176000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491462829576192/vid/avc1/1280x720/FpuIrNX1W-4y27VP.mp4?tag=29"
+          },
+          {
+           "bitrate": 10368000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491462829576192/vid/avc1/1920x1080/bAOSBPqnlNcLHeSJ.mp4?tag=29"
+          },
+          {
+           "bitrate": 25128000,
+           "content_type": "video/mp4",
+           "url": "https://video.twimg.com/amplify_video/2135491462829576192/vid/avc1/3840x2160/7AVDoza2GnkMBVD2.mp4?tag=29"
+          }
+         ]
+        }
+       }
+      ],
+      "mention_entities": [],
+      "rest_id": "2135491927021932996",
+      "url_entities": [
+       {
+        "display_url": "spacex.com/launches/stars…",
+        "expanded_url": "https://spacex.com/launches/starship-flight-16",
+        "indices": [
+         210,
+         233
+        ],
+        "url": "https://t.co/nMgQ5gtfUi"
+       }
+      ]
+     }
+    },
+    "rest_id": "2135519149774532870",
+    "url_entities": []
+   }
+  }
+ }
+}

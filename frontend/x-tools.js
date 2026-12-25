@@ -6,21 +6,71 @@
   if (window.__xnowMediaToolsInstalled) return;
   window.__xnowMediaToolsInstalled = true;
 
-  // The native bridge is resolved LAZILY at call time — the Tauri runtime
-  // injects `window.__TAURI__` via its own document-start script, whose exact
-  // ordering vs. this init script is not guaranteed. A load-time capture can
-  // therefore be `undefined` even though the bridge is live (the visible
-  // symptom: media saves silently degrade and every path "fails").
-  function hasNativeBridge() {
-    return typeof window.__TAURI__?.core?.invoke === "function";
+  // Resolved at call time: Tauri adds its bridge in a script of its own, and the
+  // order of the two scripts is not fixed.
+  function invoke(command, args) {
+    const call = window.__TAURI__?.core?.invoke;
+    return typeof call === "function"
+      ? call(command, args)
+      : Promise.reject(new Error("X-Now native bridge is unavailable."));
   }
 
-  function nativeInvoke(command, args) {
-    const inv = window.__TAURI__?.core?.invoke;
-    if (typeof inv !== "function") {
-      return Promise.reject(new Error("X-Now native bridge is unavailable."));
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // One icon set for every X-Now control: 24px grid, 1.8 stroke, currentColor.
+  const ICONS = {
+    close: ["M18 6 6 18", "M6 6l12 12"],
+    check: ["M5 12.5 10 17.5 19 7"],
+    info: ["M12 11v6", "M12 7v.5"],
+    download: ["M12 3v12", "m7 10 5 5 5-5", "M5 20h14"],
+    refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 4v5h-5"],
+    window: ["M5.5 4h13A2.5 2.5 0 0 1 21 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11A2.5 2.5 0 0 1 5.5 4z", "M3 9h18"],
+    minimize: ["M14 10l7-7", "M20 10h-6V4", "M10 14l-7 7", "M4 14h6v6"],
+    moon: ["M20.4 14.5A8.5 8.5 0 0 1 9.5 3.6a8.5 8.5 0 1 0 10.9 10.9z"],
+    speaker: ["M11 5 6 9H3v6h3l5 4z", "M15.5 8.5a5 5 0 0 1 0 7", "M18.5 5.5a9 9 0 0 1 0 13"],
+    folder: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"],
+    display: ["M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z", "M9 21h6", "M12 17v4"],
+    about: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 11v5", "M12 8v.2"]
+  };
+  function svgIcon(name) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    const attributes = {
+      viewBox: "0 0 24 24", "aria-hidden": "true", fill: "none", stroke: "currentColor",
+      "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round"
+    };
+    for (const [key, value] of Object.entries(attributes)) svg.setAttribute(key, value);
+    for (const d of ICONS[name]) {
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", d);
+      svg.appendChild(path);
     }
-    return inv(command, args);
+    return svg;
+  }
+
+  // Keeps Tab inside an open dialog. Returns the function that ends the trap.
+  function trapFocus(container) {
+    const onTab = event => {
+      if (event.key !== "Tab") return;
+      const stops = Array.from(container.querySelectorAll("button, input, a[href]"))
+        .filter(node => !node.disabled && node.tabIndex >= 0 && node.offsetParent !== null);
+      if (!stops.length) return;
+      const first = stops[0];
+      const last = stops[stops.length - 1];
+      const at = document.activeElement;
+      const inside = container.contains(at);
+      if (event.shiftKey ? at === first || !inside : at === last || !inside) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+    };
+    document.addEventListener("keydown", onTab, true);
+    return () => document.removeEventListener("keydown", onTab, true);
   }
 
   const state = {
@@ -29,8 +79,7 @@
     progress: null,
     activeVideo: null,
     viewer: null,
-    videoAudioUnlocked: false,
-    tweetCache: new Map()
+    videoAudioUnlocked: false
   };
 
   const style = document.createElement("style");
@@ -45,6 +94,7 @@
       --xnow-muted: #8b98a5;
       --xnow-accent: #1d9bf0;
       --xnow-accent-ink: #ffffff;
+      --xnow-accent-fill: #1475c0;
       --xnow-knob: #ffffff;
       --xnow-danger: #f4212e;
       --xnow-success: #00ba7c;
@@ -57,6 +107,15 @@
       --xnow-radius-lg: 16px;
       --xnow-ease: cubic-bezier(0.2, 0, 0, 1);
       --xnow-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+      --xnow-scrim: rgba(0, 0, 0, 0.55);
+      --xnow-scrim-deep: rgba(0, 0, 0, 0.88);
+      --xnow-close: #e11d48;
+      --xnow-paper-light: #ffffff;
+      --xnow-paper-light-mark: #d3dce1;
+      --xnow-paper-dark: #000000;
+      --xnow-paper-dark-mark: #333a40;
+      --xnow-font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --xnow-font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
     }
     :root[data-xnow-theme="dim"] {
       --xnow-bg: #15202b;
@@ -68,7 +127,7 @@
       --xnow-raised: #f7f9f9;
       --xnow-sub: #536471;
       --xnow-track: #536471;
-      --xnow-accent: #1a8cd8;
+      --xnow-accent: #0f73bb;
       --xnow-danger: #d7192a;
       --xnow-success: #00875a;
       --xnow-border: #cfd9de;
@@ -92,9 +151,10 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 20px;
-      background: rgba(0, 0, 0, 0.88);
-      font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      /* Clear of the window buttons in the top right corner. */
+      padding: 44px 20px 20px;
+      background: var(--xnow-scrim-deep);
+      font: 13px var(--xnow-font);
     }
 
     .xnow-media-viewer__panel {
@@ -137,7 +197,7 @@
       border-radius: var(--xnow-radius-sm);
       background: transparent;
       color: var(--xnow-text);
-      font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font: 500 12.5px/1 var(--xnow-font);
       cursor: pointer;
       transition: background-color 120ms var(--xnow-ease);
     }
@@ -147,16 +207,16 @@
     }
 
     .xnow-media-viewer__toolbar button.is-primary {
-      background: var(--xnow-accent);
-      border-color: var(--xnow-accent);
+      background: var(--xnow-accent-fill);
+      border-color: var(--xnow-accent-fill);
       color: var(--xnow-accent-ink);
       font-weight: 600;
     }
 
     .xnow-media-viewer__toolbar .xnow-media-viewer__close {
+      display: grid;
+      place-items: center;
       margin-left: auto;
-      font-size: 18px;
-      padding: 0 10px;
     }
 
     .xnow-media-viewer__zoom {
@@ -215,7 +275,7 @@
       background: var(--xnow-raised);
       color: var(--xnow-text);
       box-shadow: var(--xnow-shadow);
-      font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font: 13px var(--xnow-font);
       transform-origin: top left;
       animation: xnow-pop 120ms var(--xnow-ease);
     }
@@ -228,6 +288,7 @@
       border-radius: var(--xnow-radius-sm);
       background: transparent;
       color: var(--xnow-text);
+      font: inherit;
       text-align: left;
       cursor: pointer;
       transition: background-color 120ms var(--xnow-ease);
@@ -261,7 +322,7 @@
       border-radius: var(--xnow-radius-md);
       background: var(--xnow-raised);
       box-shadow: var(--xnow-shadow);
-      font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font: 13px var(--xnow-font);
       color: var(--xnow-text);
       animation: xnow-toast-in 220ms var(--xnow-ease);
       pointer-events: auto;
@@ -290,18 +351,17 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 12px;
-      font-weight: 700;
     }
 
-    .xnow-toast-icon.success { background: rgba(0, 186, 124, 0.2); color: var(--xnow-success); }
-    .xnow-toast-icon.error { background: rgba(244, 33, 46, 0.2); color: var(--xnow-danger); }
-    .xnow-toast-icon.info { background: rgba(29, 155, 240, 0.2); color: var(--xnow-accent); }
+    .xnow-toast-icon svg { width: 14px; height: 14px; }
+    .xnow-toast-icon.success { background: color-mix(in srgb, var(--xnow-success) 20%, transparent); color: var(--xnow-success); }
+    .xnow-toast-icon.error { background: color-mix(in srgb, var(--xnow-danger) 20%, transparent); color: var(--xnow-danger); }
+    .xnow-toast-icon.info { background: var(--xnow-accent-soft); color: var(--xnow-accent); }
 
     .xnow-toast-spinner {
       width: 14px;
       height: 14px;
-      border: 2px solid rgba(29, 155, 240, 0.3);
+      border: 2px solid var(--xnow-accent-soft);
       border-top-color: var(--xnow-accent);
       border-radius: 50%;
       animation: xnow-toast-spin 0.8s linear infinite;
@@ -343,7 +403,7 @@
       font-size: 12px;
       line-height: 1.3;
       color: var(--xnow-muted);
-      word-break: break-all;
+      overflow-wrap: anywhere;
     }
 
     /* ── X-Now UI polish: denser composer + readable sidebar ──────────── */
@@ -381,13 +441,14 @@
        items (Lists, Communities, Business, Ads, Create your Space,
        Settings and privacy, ...), so force the spans too — the container
        rule alone is not enough. */
-    [role="menuitem"],
-    [role="menu"] a,
-    [role="menu"] button,
-    [role="menu"] span,
-    [role="menu"] span * {
+    [role="menu"]:not(.xnow-media-menu) :is([role="menuitem"], a, button, span, span *) {
       font-size: 17px !important;
     }
+
+    /* X's floating "Get the app" card. X-Now is the app, and the card covers the
+       page's bottom corner. It has no name to match, only its shape: a fixed
+       button that holds an inline QR image. */
+    button.fixed:has(> img[src^="data:image/svg+xml"]) { display: none !important; }
 
     /* Video mount guard (see __xnowVideoMountGuard below): a freshly mounted
        feed video with no poster frame stays unrendered until its first frame
@@ -399,12 +460,18 @@
 
   `;
 
+  // This runs before the document has a root. Waiting for DOMContentLoaded would
+  // show X without these rules first, so the style goes in with the root itself.
   function appendStyle() {
-    if (document.documentElement) document.documentElement.appendChild(style);
-    else document.addEventListener("DOMContentLoaded", appendStyle, { once: true });
+    if (!document.documentElement) return false;
+    document.documentElement.appendChild(style);
+    return true;
   }
-
-  appendStyle();
+  if (!appendStyle()) {
+    new MutationObserver((_, watcher) => {
+      if (appendStyle()) watcher.disconnect();
+    }).observe(document, { childList: true });
+  }
 
   function elementFromTarget(target) {
     if (target instanceof Element) return target;
@@ -419,32 +486,20 @@
 
   // X renders posts as <article data-testid="tweet"> and opens media in
   // [role=dialog] lightboxes; player containers carry data-testid="videoPlayer".
-  function isPostImage(image) {
-    if (!(image instanceof HTMLImageElement)) return false;
-    const rect = image.getBoundingClientRect();
-    const hasPostContext = Boolean(image.closest("article, [role=dialog]"));
+  function isPostMedia(media) {
+    if (!(media instanceof HTMLImageElement || media instanceof HTMLVideoElement)) return false;
+    const rect = media.getBoundingClientRect();
+    const hasPostContext = Boolean(media.closest("article, [role=dialog]"));
     return (hasPostContext || (rect.width >= 260 && rect.height >= 260))
       && rect.width >= 120
       && rect.height >= 120
-      && !image.closest("header, nav, aside, .xnow-media-viewer");
-  }
-
-  function isPostVideo(video) {
-    if (!(video instanceof HTMLVideoElement)) return false;
-    const rect = video.getBoundingClientRect();
-    const hasPostContext = Boolean(video.closest("article, [role=dialog]"));
-    return (hasPostContext || (rect.width >= 260 && rect.height >= 260))
-      && rect.width >= 120
-      && rect.height >= 120
-      && !video.closest("header, nav, aside, .xnow-media-viewer");
+      && !media.closest("header, nav, aside, .xnow-media-viewer");
   }
 
   function mediaFromTarget(target) {
     const element = elementFromTarget(target);
     const media = element?.closest?.("img, video");
-    if (media instanceof HTMLImageElement && isPostImage(media)) return media;
-    if (media instanceof HTMLVideoElement && isPostVideo(media)) return media;
-    return null;
+    return isPostMedia(media) ? media : null;
   }
 
   function mediaAtPoint(x, y) {
@@ -459,10 +514,8 @@
     const candidates = article.querySelectorAll("img, video");
     for (const media of candidates) {
       const rect = media.getBoundingClientRect();
-      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
-        if (media instanceof HTMLImageElement && isPostImage(media)) return media;
-        if (media instanceof HTMLVideoElement && isPostVideo(media)) return media;
-      }
+      const under = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+      if (under && isPostMedia(media)) return media;
     }
     return null;
   }
@@ -507,13 +560,13 @@
     }
   }
 
+  // Turns the sound on once per video. After that, a mute is the user's choice.
   function activateVideoAudio(video) {
-    if (!(video instanceof HTMLVideoElement)) return;
+    if (video.xnowActivatedSrc === (video.currentSrc || "none")) return;
     try {
-      state.videoAudioUnlocked = true;
+      video.xnowActivatedSrc = video.currentSrc || "none";
       video.volume = defaultVolumeForVideo(video);
       video.muted = false;
-      video.dataset.xnowAudioUserActivated = "1";
     } catch (error) {
       console.warn("X-Now could not enable video audio after the user gesture:", error);
     }
@@ -533,7 +586,9 @@
     if (!(media instanceof HTMLVideoElement)) return;
     state.activeVideo = media;
     state.videoAudioUnlocked = true;
-    if (isStandaloneVideo(media)) activateVideoAudio(media);
+    // A press on X's own player controls, such as its mute button, is X's to handle.
+    const onControl = elementFromTarget(event.target)?.closest("button, input, [role=button], [role=slider]");
+    if (isStandaloneVideo(media) && !onControl) activateVideoAudio(media);
   }, true);
 
   // "Unmute videos when X-Now is active" (Settings). Unmutes each source once, and only
@@ -552,8 +607,14 @@
     }
   }
   document.addEventListener("play", event => unmuteForActiveWindow(event.target), true);
-  window.addEventListener("focus", () => {
+  const unmuteActiveVideo = () => {
     if (state.activeVideo && !state.activeVideo.paused) unmuteForActiveWindow(state.activeVideo);
+  };
+  window.addEventListener("focus", unmuteActiveVideo);
+  // A volume changed in Settings reaches the videos already on the page.
+  window.addEventListener("xnow:settings-applied", () => {
+    document.querySelectorAll("video").forEach(applyDefaultVideoAudio);
+    unmuteActiveVideo();
   });
 
   function isVideoOnScreen(video) {
@@ -566,7 +627,7 @@
 
   function visibleVideos() {
     return Array.from(document.querySelectorAll("video"))
-      .filter(video => isVisible(video) && isVideoOnScreen(video) && isPostVideo(video));
+      .filter(video => isVisible(video) && isVideoOnScreen(video) && isPostMedia(video));
   }
 
   // ── IntersectionObserver: track the in-view video (NO forced playback) ────
@@ -740,7 +801,6 @@
         .map(attribute => media.getAttribute(attribute)),
       ...Array.from(media.querySelectorAll?.("source[src]") || []).map(source => source.src)
     ];
-    if (media instanceof HTMLImageElement) candidates.push(media.poster);
     return candidates.find(url => /^(https?:\/\/|blob:)/i.test(url || "")) || "";
   }
 
@@ -784,50 +844,6 @@
     return normalizeXPostUrl(canonicalUrl);
   }
 
-  function mediaUrlsFromResources(media) {
-    const isVideo = media instanceof HTMLVideoElement;
-    const entries = (typeof window.performance?.getEntriesByType === "function"
-      ? window.performance.getEntriesByType("resource")
-      : []) || [];
-    const resources = entries
-      .filter(entry => /^https?:\/\//i.test(entry.name || ""))
-      .filter(entry => {
-        const url = entry.name || "";
-        // X UI assets (the login-card animation, icons, etc.) are loaded as
-        // videos/images but are NEVER post media — never save them.
-        if (/twimg\.com\/static\//i.test(url) || /abs\.twimg\.com\//i.test(url)) return false;
-        const initiatorType = String(entry.initiatorType || "").toLowerCase();
-        if (isVideo && initiatorType === "video") return true;
-        // Note: modern X image URLs carry NO file extension — the format lives
-        // in the query (?format=jpg&name=240x240) — so match by twimg host.
-        return isVideo
-          ? /video\.twimg\.com\//i.test(url) || /\.mp4(?:[?#]|$)/i.test(url)
-          : /(?:pbs|video)\.twimg\.com\//i.test(url);
-      })
-      .map(entry => entry.name);
-    return Array.from(new Set(resources.reverse()));
-  }
-
-  // X's video elements carry a poster thumbnail whose URL shares the video's
-  // numeric ID (ext_tw_video_thumb/<ID> or amplify_video_thumb/<ID>). The
-  // video's stream URL (video.twimg.com/ext_tw_video/<ID> or
-  // /amplify_video/<ID>) carries the same ID — a strong scoping signal that
-  // pins page-wide resource entries to the CLICKED video.
-  function videoIdFromPoster(media) {
-    const poster = media?.poster || media?.getAttribute?.("poster") || "";
-    const match = String(poster).match(/(?:ext_tw_video|amplify_video)_thumb\/(\d+)/);
-    return match ? match[1] : "";
-  }
-
-  function scopedVideoResources(media) {
-    const id = videoIdFromPoster(media);
-    if (!id) return []; // never page-wide for videos — attribution impossible
-    const needle = `/${id}/`;
-    const all = mediaUrlsFromResources(media);
-    const scoped = all.filter(url => url.includes(needle));
-    return scoped.length ? scoped : [];
-  }
-
   // Only URLs we can actually save: no HLS playlists (m3u8 / /pl/ paths),
   // and no X UI assets (login-card animation, icons) — they are loaded as
   // videos/images but are NEVER post media.
@@ -839,112 +855,28 @@
       && !/abs\.twimg\.com\//i.test(url);
   }
 
-  // X serves every image in resolution variants of the same media ID
-  // (?name=small|medium|large|orig). The feed element usually exposes a small
-  // thumbnail — offer the full-resolution variants as candidates so saving
-  // gets the ORIGINAL, not the thumbnail.
-  function resolutionVariants(url) {
-    try {
-      const parsed = new URL(url);
-      if (!/(?:pbs|video)\.twimg\.com\//i.test(parsed.hostname + parsed.pathname)) return [];
+  // The addresses to try for a picture, best first. The page shows a small copy;
+  // X keeps the original only in the format it was posted in (JPG or PNG), and
+  // answers 404 for the other one.
+  function imageUrls(image) {
+    const direct = sourceUrl(image);
+    const urls = [];
+    if (/^https:\/\/pbs\.twimg\.com\//i.test(direct)) {
+      const parsed = new URL(direct);
       const base = `${parsed.origin}${parsed.pathname}`;
-      const rawFmt = (parsed.searchParams.get("format") || "jpg").toLowerCase();
-      // Prefer JPG over WebP for universal image viewer/editor compatibility,
-      // while preserving lossless PNG when X serves PNG.
-      const compatFmt = rawFmt === "webp" || rawFmt === "jpeg" ? "jpg" : rawFmt;
-      const variants = [
-        `${base}?format=${compatFmt}&name=orig`,
-        `${base}?format=${compatFmt}&name=large`
-      ];
-      return variants.filter(variant => variant !== url);
-    } catch (error) {
-      return [];
+      const formats = parsed.searchParams.get("format") === "png" ? ["png", "jpg"] : ["jpg", "png"];
+      urls.push(
+        `${base}?format=${formats[0]}&name=orig`,
+        `${base}?format=${formats[1]}&name=orig`,
+        `${base}?format=${formats[0]}&name=large`
+      );
     }
-  }
-
-  // X embeds JSON-escaped and HTML-escaped URLs in its pages — unescape them
-  // so candidate URLs are actually fetchable (ported from the IG-Now tools).
-  function normalizeMediaUrl(url) {
-    return String(url || "")
-      .replaceAll("\\u0026", "&")
-      .replaceAll("\\u003A", ":")
-      .replaceAll("\\u002F", "/")
-      .replaceAll("\\u003F", "?")
-      .replaceAll("\\u003D", "=")
-      .replaceAll("\\/", "/")
-      .replaceAll("&amp;", "&");
-  }
-
-  // The IG-Now method: probe the post's own page for its canonical media —
-  // og:video / og:image metas plus any video.twimg / pbs.twimg URLs embedded
-  // in the HTML. Covers the cases where the <video> only exposes a blob: URL
-  // (MSE streaming) and resource entries are missing.
-  async function mediaUrlsFromPost(postUrl) {
-    if (!postUrl) return [];
-    try {
-      const response = await fetch(postUrl, { credentials: "include" });
-      if (!response.ok) return [];
-      const html = await response.text();
-      const fragment = new DOMParser().parseFromString(html, "text/html");
-      const metaUrls = Array.from(fragment.querySelectorAll(
-        "meta[property='og:video'], meta[property='og:video:secure_url'], " +
-        "meta[property='og:video:url'], meta[property='og:image'], " +
-        "meta[property='og:image:secure_url'], meta[property='twitter:player:stream'], " +
-        "meta[property='twitter:player:stream:content_type']"
-      )).map(meta => normalizeMediaUrl(meta.content));
-      const textUrls = normalizeMediaUrl(html).match(/https?:\/\/[^"'\s]+/g) || [];
-      const candidates = [...metaUrls, ...textUrls].filter(url =>
-        isUsableMediaUrl(url)
-        && (/video\.twimg\.com\//i.test(url)
-          || (/pbs\.twimg\.com\//i.test(url) && (/\.(?:jpe?g|png|webp|avif)(?:[?#]|$)/i.test(url) || /\/media\//i.test(url)))
-          || /\.mp4(?:[?#]|$)/i.test(url)));
-      return Array.from(new Set(candidates));
-    } catch (error) {
-      console.warn("X-Now could not inspect the post page for media URLs:", error);
-      return [];
-    }
-  }
-
-  async function mediaUrlCandidates(media, { includePostFetch = true } = {}) {
-    const directUrl = sourceUrl(media);
-    const candidates = [];
-    const addCandidate = url => {
-      if (!url || candidates.includes(url)) return;
-      candidates.push(url);
-    };
-    const directIsUsable = isUsableMediaUrl(directUrl);
-    // Order: element/variant URLs, then POST-SCOPED candidates (the clicked
-    // post page's video/image URLs — never a neighbour), then for videos only
-    // the resources scoped to the clicked element via its poster's media ID.
-    // Skip fetching the full post HTML when the element already exposes a
-    // direct https:// media URL (fallback fetches it only if direct saves fail).
-    if (media instanceof HTMLImageElement) {
-      resolutionVariants(directUrl).forEach(addCandidate);
-      addCandidate(directUrl);
-      if (includePostFetch && !directIsUsable) {
-        (await mediaUrlsFromPost(postUrlForMedia(media))).forEach(addCandidate);
-      }
-      mediaUrlsFromResources(media).forEach(addCandidate);
-    } else {
-      addCandidate(directUrl);
-      resolutionVariants(directUrl).forEach(addCandidate);
-      if (includePostFetch && !directIsUsable) {
-        (await mediaUrlsFromPost(postUrlForMedia(media))).forEach(addCandidate);
-      }
-      scopedVideoResources(media).forEach(addCandidate);
-    }
-    return candidates.filter(isUsableMediaUrl);
+    return Array.from(new Set([...urls, direct])).filter(isUsableMediaUrl);
   }
 
   function openDefaultBrowser(url) {
     if (!/^https?:\/\//i.test(url || "")) return;
-    if (hasNativeBridge()) {
-      nativeInvoke("open_external_url", { url }).catch(() => {
-        window.open(url, "_blank", "noopener,noreferrer");
-      });
-      return;
-    }
-    window.open(url, "_blank", "noopener,noreferrer");
+    invoke("open_external_url", { url }).catch(() => window.open(url, "_blank", "noopener,noreferrer"));
   }
 
   // Fade the card out, then remove it. The timer guarantees removal even when
@@ -974,7 +906,7 @@
       ring.className = "xnow-toast-spinner";
       icon.appendChild(ring);
     } else {
-      icon.textContent = kind === "error" ? "✕" : kind === "info" ? "ℹ" : "✓";
+      icon.appendChild(svgIcon(kind === "error" ? "close" : kind === "info" ? "info" : "check"));
     }
 
     const body = document.createElement("div");
@@ -1016,16 +948,15 @@
   function showSavedToast(kind, savedPath) {
     const folder = String(savedPath || "").replace(/[\\/][^\\/]+$/, "");
     renderToast({
-      title: `Saved ${kind} ✓`,
+      title: `Saved ${kind}`,
       sub: folder || "the X-Now folder in Downloads",
       kind: "success"
     });
   }
 
   async function saveBytesInApp(buffer, kind) {
-    if (!hasNativeBridge()) throw new Error("X-Now native bridge is unavailable.");
     const bytes = Array.from(new Uint8Array(buffer));
-    return nativeInvoke("save_media_bytes", { data: bytes, mediaType: kind });
+    return invoke("save_media_bytes", { data: bytes, mediaType: kind });
   }
 
   async function downloadFromSignedInPage(url, kind) {
@@ -1053,7 +984,7 @@
   async function openCobaltForVideo(media) {
     const postUrl = postUrlForMedia(media);
     if (!postUrl) {
-      showToast("X did not expose a post link. Use More > Copy link, then open cobalt.tools.");
+      showToast("X did not expose a post link. Use More > Copy link, then open cobalt.tools.", "error");
       return;
     }
     try {
@@ -1063,12 +994,10 @@
     }
 
     let downloadFolder = "the X-Now folder in Downloads";
-    if (hasNativeBridge()) {
-      try {
-        downloadFolder = await nativeInvoke("prepare_download_folder");
-      } catch (error) {
-        console.warn("X-Now could not prepare the download folder:", error);
-      }
+    try {
+      downloadFolder = await invoke("prepare_download_folder");
+    } catch (error) {
+      console.warn("X-Now could not prepare the download folder:", error);
     }
 
     const cobaltUrl = `https://cobalt.tools/?u=${encodeURIComponent(postUrl)}`;
@@ -1076,157 +1005,90 @@
     showToast(`Copied the post link and opened Cobalt. Choose Save and use ${downloadFolder}.`, "info");
   }
 
-  // Success-side diagnostics: mirror the chosen source + candidates into the
-  // page title so the Rust side logs them (XNOWLOG: branch). The app log then
-  // shows exactly what was resolved for every save.
-  function logSaveDiagnostics(kind, source, sources, postUrl) {
-    try {
-      const summary = {
-        kind,
-        source: String(source || "").slice(0, 200),
-        postUrl: String(postUrl || "").slice(0, 150),
-        candidates: (sources || []).slice(0, 5).map(u => String(u).slice(0, 150))
-      };
-      document.title = `XNOWLOG:${JSON.stringify(summary)}`.slice(0, 900);
-    } catch (error) {
-      console.warn("X-Now could not set the diagnostic title:", error);
-    }
+  // The app log shows what was saved and from where (`XNOWLOG:` in lib.rs).
+  function reportToNative(prefix, text) {
+    document.title = `${prefix}:${text}`.slice(0, 900);
   }
 
-  // The progress card is dismissed however the save ends.
+  // Every file is named by the native side, which also records it in Saved media.
   async function saveMedia(media) {
+    const kind = media instanceof HTMLVideoElement ? "video" : "image";
+    renderToast({ title: `Downloading ${kind}…`, sub: "Please wait", kind: "spinner", sticky: true });
     try {
-      await saveMediaInner(media);
+      const savedPath = await (kind === "video" ? saveVideo(media) : saveImage(media));
+      showSavedToast(kind, savedPath);
+    } catch (error) {
+      const reason = String(error?.message || error);
+      reportToNative(`XNOWERR:${kind}`, reason);
+      if (kind === "video") await handOffVideo(media, reason);
+      else showToast(`X blocked this image download (${reason}). Open the post in your browser and try again.`, "error");
     } finally {
-      dismissProgress();
+      state.progress?.remove();
+      state.progress = null;
     }
   }
 
-  function dismissProgress() {
-    state.progress?.remove();
-    state.progress = null;
+  async function saveImage(image) {
+    const referer = postUrlForMedia(image) || "https://x.com/";
+    let failure = new Error("X did not expose an image address");
+    for (const url of imageUrls(image)) {
+      for (const save of [
+        () => invoke("download_media", { url, mediaType: "image", referer }),
+        () => downloadFromSignedInPage(url, "image")
+      ]) {
+        try {
+          const savedPath = await save();
+          reportToNative("XNOWLOG", JSON.stringify({ kind: "image", url, referer }));
+          return savedPath;
+        } catch (error) {
+          failure = error;
+        }
+      }
+    }
+    throw failure;
+  }
+
+  // X's player usually streams, so the file comes from the post's own data.
+  async function saveVideo(video) {
+    const direct = sourceUrl(video);
+    const { url, payloadJson, itemHint } = describePost(video);
+    if (isUsableMediaUrl(direct)) {
+      try {
+        return await invoke("download_media", { url: direct, mediaType: "video", referer: url || "https://x.com/" });
+      } catch (error) {
+        console.warn("X-Now could not save the direct video address:", error);
+      }
+    }
+    if (!url) throw new Error("X did not expose a post link");
+    return invoke("save_post_media", { url, payloadJson, itemHint });
   }
 
   // The Cobalt hand-off is the video fallback. The Settings switch can turn it off.
-  async function handOffVideo(media) {
+  async function handOffVideo(video, reason) {
     if (window.__xnowSettings?.cobaltFallback === false) {
-      showToast("X did not expose a direct video URL. Open the post in your browser to save it.", "info");
+      showToast(`This video could not be saved. ${reason}`, "error");
       return;
     }
-    await openCobaltForVideo(media);
+    await openCobaltForVideo(video);
   }
 
-  async function saveMediaInner(media) {
-    const kind = media instanceof HTMLVideoElement ? "video" : "image";
-    const postUrl = postUrlForMedia(media);
-    const referer = postUrl || "https://x.com/";
-
-    // "Downloading…" card (bottom-right, spinner, stays until done).
-    renderToast({ title: `Downloading ${kind}…`, sub: "Please wait", kind: "spinner", sticky: true });
-
-    let sources = await mediaUrlCandidates(media);
-    // If direct/variant URLs fail, fetch the post page as a second pass.
-    const trySources = async list => {
-      let lastErr = "";
-      for (const source of list) {
-        if (hasNativeBridge()) {
-          try {
-            const savedPath = await nativeInvoke("download_media", {
-              url: source,
-              mediaType: kind,
-              referer
-            });
-            logSaveDiagnostics(kind, source, list, postUrl);
-            showSavedToast(kind, savedPath);
-            return { ok: true, error: "" };
-          } catch (error) {
-            lastErr = String(error?.message || error);
-            console.warn("X-Now native URL media download failed; trying the next source:", error);
-          }
-        }
-        try {
-          const savedPath = await downloadFromSignedInPage(source, kind);
-          logSaveDiagnostics(kind, source, list, postUrl);
-          showSavedToast(kind, savedPath);
-          return { ok: true, error: "" };
-        } catch (error) {
-          lastErr = String(error?.message || error);
-          console.warn("X-Now signed-in media save failed; trying the next source:", error);
-        }
-      }
-      return { ok: false, error: lastErr };
-    };
-
-    console.warn("[X-Now] saveMedia candidates:", sources);
-    let outcome = sources.length ? await trySources(sources) : { ok: false, error: "" };
-    if (outcome.ok) return;
-
-    if (isUsableMediaUrl(sourceUrl(media))) {
-      const postFallback = (await mediaUrlsFromPost(postUrl)).filter(
-        u => isUsableMediaUrl(u) && !sources.includes(u)
-      );
-      if (postFallback.length) {
-        sources = [...sources, ...postFallback];
-        outcome = await trySources(postFallback);
-        if (outcome.ok) return;
-      }
-    }
-
-    if (!sources.length) {
-      // No direct URL at all (e.g. blob-only MSE streams) — hand off to Downloader or Cobalt.
-      if (kind === "video") {
-        await handOffVideo(media);
-        return;
-      }
-      showToast("X did not expose a direct image URL; try opening the post in your browser.", "info");
-      return;
-    }
-
-    // Every direct path failed — hand the video off to Cobalt (IG-Now method).
-    if (kind === "video") {
-      await handOffVideo(media);
-      return;
-    }
-    const reason = outcome.error || "all methods failed";
-    // Diagnostic channel: mirror the reason into the page title so the Rust
-    // side logs it (XNOWERR: branch) — plus the user-visible toast.
-    try {
-      document.title = `XNOWERR:image:${String(reason).slice(0, 300)}`;
-    } catch (error) {
-      console.warn("X-Now could not set the diagnostic title:", error);
-    }
-    showToast(`X blocked this image download (${reason}). ` +
-      "Open the post in your browser and try again.", "error");
+  function openMediaInBrowser(media) {
+    const url = postUrlForMedia(media) || (isUsableMediaUrl(sourceUrl(media)) ? sourceUrl(media) : "");
+    if (url) openDefaultBrowser(url);
+    else showToast("X-Now could not find the link of this post.", "error");
   }
 
-  async function openMediaInBrowser(media) {
-    const postUrl = postUrlForMedia(media);
-    if (postUrl) {
-      openDefaultBrowser(postUrl);
-      return;
-    }
-    const canonicalUrl = document.querySelector("link[rel='canonical']")?.href
-      || document.querySelector("meta[property='og:url']")?.content;
-    const normalized = normalizeXPostUrl(canonicalUrl);
-    if (normalized) {
-      openDefaultBrowser(normalized);
-      return;
-    }
-    const mediaUrl = (await mediaUrlCandidates(media))[0];
-    if (mediaUrl) {
-      openDefaultBrowser(mediaUrl);
-      return;
-    }
-    showToast("X-Now could not resolve the exact post link.");
-  }
-
-  function closeMenu() {
-    state.menu?.remove();
+  let menuReturn = null;
+  function closeMenu({ refocus = false } = {}) {
+    if (!state.menu) return;
+    state.menu.remove();
     state.menu = null;
+    if (refocus) menuReturn?.focus?.({ preventScroll: true });
   }
 
   function showMenu(items, x, y) {
     closeMenu();
+    menuReturn = document.activeElement;
     const menu = document.createElement("div");
     menu.className = "xnow-media-menu xnow-ui";
     menu.setAttribute("role", "menu");
@@ -1251,6 +1113,12 @@
     menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8))}px`;
     // Arrow keys, Home and End move between items; the first item takes focus.
     menu.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        closeMenu({ refocus: true });
+        return;
+      }
+      if (event.key === "Tab") closeMenu({ refocus: true });
       const buttons = Array.from(menu.querySelectorAll("button"));
       const index = buttons.indexOf(document.activeElement);
       const target = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: buttons.length - 1 }[event.key];
@@ -1269,8 +1137,8 @@
 
   // A fixed-position menu must not float away from its target: close it on
   // scroll, resize and Escape.
-  window.addEventListener("scroll", closeMenu, { capture: true, passive: true });
-  window.addEventListener("resize", closeMenu, { passive: true });
+  window.addEventListener("scroll", () => closeMenu(), { capture: true, passive: true });
+  window.addEventListener("resize", () => closeMenu(), { passive: true });
   // ── Built-in Image Viewer (Ctrl/Cmd+click or Context Menu) ───────────────
   function updateViewerTransform() {
     if (!state.viewer) return;
@@ -1306,15 +1174,18 @@
 
   function closeImageViewer() {
     if (!state.viewer) return;
-    if (state.viewer.cleanup) state.viewer.cleanup();
-    state.viewer.overlay.remove();
+    const { cleanup, overlay, returnFocus } = state.viewer;
+    cleanup();
+    overlay.remove();
     state.viewer = null;
+    returnFocus?.focus?.({ preventScroll: true });
   }
 
   function showImageViewer(image) {
     if (!(image instanceof HTMLImageElement)) return;
     closeMenu();
     closeImageViewer();
+    const returnFocus = document.activeElement;
 
     const overlay = document.createElement("div");
     overlay.className = "xnow-media-viewer xnow-ui";
@@ -1338,12 +1209,12 @@
     dlButton.textContent = "Downloader";
     dlButton.addEventListener("click", () => {
       closeImageViewer();
-      openNativeDownloader(postUrlForMedia(image), image);
+      openDownloader(postUrlForMedia(image), image);
     });
 
     const zoomOut = document.createElement("button");
     zoomOut.type = "button";
-    zoomOut.textContent = "-";
+    zoomOut.textContent = "\u2212";
     zoomOut.setAttribute("aria-label", "Zoom out");
     zoomOut.addEventListener("click", () => setViewerScale((state.viewer?.scale || 1) - 0.15));
 
@@ -1386,12 +1257,12 @@
 
     const hint = document.createElement("span");
     hint.className = "xnow-media-viewer__hint";
-    hint.textContent = "+/− zoom · 0 fit · 1 100% · Esc close";
+    hint.textContent = "Scroll to zoom, drag to move";
 
     const close = document.createElement("button");
     close.className = "xnow-media-viewer__close";
     close.type = "button";
-    close.textContent = "\u00D7";
+    close.appendChild(svgIcon("close"));
     close.setAttribute("aria-label", "Close image viewer");
     close.addEventListener("click", closeImageViewer);
 
@@ -1404,15 +1275,14 @@
     const enlarged = document.createElement("img");
     enlarged.className = "xnow-media-viewer__image";
     const rawSrc = sourceUrl(image);
-    const highResSrc = resolutionVariants(rawSrc)[0] || rawSrc;
-    enlarged.src = highResSrc;
+    // The original first, then the next address each time X answers with an error.
+    const addresses = imageUrls(image);
+    enlarged.src = addresses.shift() || rawSrc;
     enlarged.alt = image.alt || "X post image";
     enlarged.draggable = false;
-    if (highResSrc !== rawSrc && rawSrc) {
-      enlarged.addEventListener("error", () => {
-        if (enlarged.src !== rawSrc) enlarged.src = rawSrc;
-      }, { once: true });
-    }
+    enlarged.addEventListener("error", () => {
+      if (addresses.length) enlarged.src = addresses.shift();
+    });
     viewport.appendChild(enlarged);
     panel.append(toolbar, viewport);
     overlay.appendChild(panel);
@@ -1423,6 +1293,7 @@
       viewport,
       image: enlarged,
       sourceImage: image,
+      returnFocus,
       zoomInput,
       zoomLabel,
       scale: 1,
@@ -1476,7 +1347,11 @@
     viewport.addEventListener("lostpointercapture", () => endDrag());
     const onWindowBlur = () => endDrag();
     window.addEventListener("blur", onWindowBlur);
-    state.viewer.cleanup = () => window.removeEventListener("blur", onWindowBlur);
+    const releaseFocus = trapFocus(overlay);
+    state.viewer.cleanup = () => {
+      window.removeEventListener("blur", onWindowBlur);
+      releaseFocus();
+    };
     close.focus({ preventScroll: true });
   }
 
@@ -1488,9 +1363,10 @@
         closeImageViewer();
         return;
       }
+      const plain = !event.ctrlKey && !event.metaKey && !event.altKey;
       const tag = document.activeElement?.tagName;
       const inRange = tag === "INPUT" && document.activeElement?.type === "range";
-      if (tag !== "TEXTAREA" && tag !== "SELECT" && (tag !== "INPUT" || inRange)) {
+      if (plain && tag !== "TEXTAREA" && tag !== "SELECT" && (tag !== "INPUT" || inRange)) {
         if (event.key === "+" || event.key === "=" || event.code === "NumpadAdd") {
           event.preventDefault();
           event.stopImmediatePropagation();
@@ -1539,10 +1415,9 @@
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "d") {
       event.preventDefault();
       event.stopImmediatePropagation();
-      openNativeDownloader();
+      openDownloader();
       return;
     }
-    if (event.key === "Escape") closeMenu();
   }, true);
 
   // ── External link handoff ─────────────────────────────────────────────────
@@ -1597,20 +1472,23 @@
     return match ? match[1] : "";
   }
 
-  function syndicationToken(id) {
-    const num = Number(id);
-    if (!Number.isFinite(num) || num <= 0) return "0";
-    return ((num / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "") || "0";
-  }
-
-  function cacheTweetPayload(tweetId, payloadJson) {
-    if (!tweetId || !payloadJson) return;
-    if (state.tweetCache.has(tweetId)) state.tweetCache.delete(tweetId);
-    state.tweetCache.set(tweetId, payloadJson);
-    if (state.tweetCache.size > 40) {
-      const oldest = state.tweetCache.keys().next().value;
-      if (oldest !== undefined) state.tweetCache.delete(oldest);
+  // The element that fills most of the middle of the window. Anything that is
+  // really visible beats anything that is not.
+  function mostCentral(elements) {
+    const middle = window.innerHeight / 2;
+    let best = null;
+    let bestScore = -Infinity;
+    for (const node of elements) {
+      const r = node.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const visible = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
+      const score = (visible > 40 ? 100000 : 0) + visible - Math.abs(r.top + r.height / 2 - middle);
+      if (score > bestScore) {
+        bestScore = score;
+        best = node;
+      }
     }
+    return best;
   }
 
   function pickActiveFeedMedia() {
@@ -1618,24 +1496,8 @@
       const vr = state.activeVideo.getBoundingClientRect();
       if (vr.bottom > 40 && vr.top < window.innerHeight - 40) return state.activeVideo;
     }
-    const candidates = Array.from(document.querySelectorAll("video, img")).filter(el => (
-      el instanceof HTMLVideoElement ? isPostVideo(el) : isPostImage(el)
-    ));
-    if (!candidates.length) return null;
-    const viewMid = window.innerHeight / 2;
-    let best = candidates[0];
-    let bestScore = -Infinity;
-    for (const el of candidates) {
-      const r = el.getBoundingClientRect();
-      const visibleH = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
-      const dist = Math.abs((r.top + r.height / 2) - viewMid);
-      const score = (visibleH > 40 ? 100000 : 0) + visibleH - dist;
-      if (score > bestScore) {
-        bestScore = score;
-        best = el;
-      }
-    }
-    return best;
+    const candidates = Array.from(document.querySelectorAll("video, img")).filter(isPostMedia);
+    return mostCentral(candidates);
   }
 
   function pickActiveTweetArticle(targetMedia) {
@@ -1649,37 +1511,23 @@
       );
       if (exact) return exact;
     }
-    const viewMid = window.innerHeight / 2;
-    let best = null;
-    let bestScore = -Infinity;
-    for (const art of articles) {
-      const r = art.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      const visibleH = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
-      if (visibleH <= 0) continue;
-      const dist = Math.abs((r.top + r.height / 2) - viewMid);
-      const score = visibleH - dist;
-      if (score > bestScore) {
-        bestScore = score;
-        best = art;
-      }
-    }
-    return best;
+    return mostCentral(articles);
   }
 
   function extractTweetFromReactFiber(anchorEl, targetTweetId) {
-    if (!(anchorEl instanceof Element)) return null;
+    if (!(anchorEl instanceof Element) || !targetTweetId) return null;
     const seen = new Set();
     const looksLikeTweet = obj => {
       if (!obj || typeof obj !== "object") return false;
       const legacy = obj.legacy || obj;
       const id = String(obj.rest_id || legacy.id_str || obj.id_str || "");
-      if (!/^\d{5,24}$/.test(id)) return false;
-      if (targetTweetId && id !== targetTweetId) return false;
+      if (id !== targetTweetId) return false;
       return Boolean(
         legacy.extended_entities?.media?.length
         || legacy.entities?.media?.length
         || obj.mediaDetails?.length
+        || obj.media_entities2?.length
+        || obj.details
         || typeof legacy.full_text === "string"
         || typeof obj.text === "string"
       );
@@ -1747,31 +1595,9 @@
     }
     const text = article.querySelector('[data-testid="tweetText"]')?.innerText?.trim() || "";
     const createdAt = article.querySelector("time")?.getAttribute("datetime") || "";
-    const items = [];
-    const seenUrls = new Set();
-
-    article.querySelectorAll("img").forEach(img => {
-      if (!isPostImage(img)) return;
-      const src = sourceUrl(img);
-      if (!isUsableMediaUrl(src)) return;
-      const variants = [...resolutionVariants(src), src].filter(isUsableMediaUrl);
-      const best = variants[0] || src;
-      if (seenUrls.has(best)) return;
-      seenUrls.add(best);
-      items.push({ kind: "image", thumbnailUrl: src, urls: variants });
-    });
-
-    article.querySelectorAll("video").forEach(video => {
-      if (!isPostVideo(video)) return;
-      const poster = video.poster || video.getAttribute("poster") || "";
-      const direct = sourceUrl(video);
-      const scoped = scopedVideoResources(video);
-      const urls = [direct, ...scoped].filter(u => isUsableMediaUrl(u));
-      items.push({
-        kind: "video",
-        thumbnailUrl: isUsableMediaUrl(poster) ? poster : "",
-        urls
-      });
+    const items = Array.from(article.querySelectorAll("img, video")).filter(isPostMedia).map(media => {
+      if (media instanceof HTMLImageElement) return { kind: "image", thumbnailUrl: sourceUrl(media), urls: imageUrls(media) };
+      return { kind: "video", thumbnailUrl: media.poster || "", urls: [sourceUrl(media)].filter(isUsableMediaUrl) };
     });
 
     if (!items.length && !text) return "";
@@ -1779,59 +1605,35 @@
       xnowSeed: true,
       tweetId: id,
       username,
-      postUrl: statusHref || fallbackUrl || "",
       createdAt,
       text,
       items
     });
   }
 
-  function findArticleForTweetId(tweetId) {
-    if (!tweetId) return null;
-    return Array.from(document.querySelectorAll('article[data-testid="tweet"], article')).find(art =>
-      Array.from(art.querySelectorAll("a[href*='/status/']")).some(a => tweetIdFromUrl(a.href) === tweetId)
-    ) || null;
+  // What the page already knows about a post: its link, X's own data for it when
+  // X's page still holds it, and which of its items is meant.
+  function describePost(media, initialUrl = "") {
+    const article = pickActiveTweetArticle(media);
+    const url = normalizeXPostUrl(initialUrl)
+      || (media ? postUrlForMedia(media) : "")
+      || normalizeXPostUrl(article?.querySelector("a[href*='/status/']")?.href)
+      || normalizeXPostUrl(window.location.href);
+    const source = media ? sourceUrl(media) : "";
+    return {
+      url: url || null,
+      payloadJson: extractTweetFromReactFiber(media || article, tweetIdFromUrl(url))
+        || extractTweetSeedFromDom(article, url)
+        || null,
+      itemHint: (source.startsWith("blob:") ? "" : source) || media?.poster || null
+    };
   }
 
-  async function openNativeDownloader(initialUrl = "", targetMedia = null) {
+  async function openDownloader(initialUrl = "", media = null) {
     closeMenu();
-    const article = pickActiveTweetArticle(targetMedia);
-    let detectedUrl = normalizeXPostUrl(initialUrl)
-      || (targetMedia ? postUrlForMedia(targetMedia) : "")
-      || (article ? normalizeXPostUrl(article.querySelector("a[href*='/status/']")?.href || "") : "")
-      || normalizeXPostUrl(window.location.href)
-      || "";
-    const tweetId = tweetIdFromUrl(detectedUrl);
-    let payloadJson = (tweetId && state.tweetCache.get(tweetId)) || "";
-    if (!payloadJson && (targetMedia || article)) {
-      payloadJson = extractTweetFromReactFiber(targetMedia || article, tweetId)
-        || extractTweetSeedFromDom(article, detectedUrl)
-        || "";
-      if (tweetId && payloadJson) cacheTweetPayload(tweetId, payloadJson);
-    }
-
-    let itemIndex = null;
-    const rawHintSrc = targetMedia ? sourceUrl(targetMedia) : "";
-    const itemHint = rawHintSrc && !rawHintSrc.startsWith("blob:")
-      ? rawHintSrc
-      : (targetMedia?.poster || "");
-    if (targetMedia && article) {
-      const mediaNodes = Array.from(article.querySelectorAll("img, video"))
-        .filter(el => el instanceof HTMLVideoElement ? isPostVideo(el) : isPostImage(el));
-      const idx = mediaNodes.indexOf(targetMedia);
-      if (idx >= 0) itemIndex = idx;
-    }
-
-    if (!hasNativeBridge()) {
-      showToast("X-Now Downloader native bridge is unavailable.", "error");
-      return false;
-    }
     try {
-      await nativeInvoke("open_downloader_window", {
-        url: detectedUrl || null,
-        payloadJson: payloadJson || null,
-        itemIndex,
-        itemHint: itemHint || null,
+      await invoke("open_downloader_window", {
+        ...describePost(media, initialUrl),
         theme: document.documentElement.dataset.xnowTheme || "black"
       });
       return true;
@@ -1842,51 +1644,8 @@
     }
   }
 
-  async function probePostForDownloader(requestId, targetUrl) {
-    if (!requestId || !hasNativeBridge()) return false;
-    let payloadJson = "";
-    const tweetId = tweetIdFromUrl(targetUrl);
-    if (tweetId && state.tweetCache.has(tweetId)) {
-      payloadJson = state.tweetCache.get(tweetId) || "";
-    }
-    if (!payloadJson && tweetId) {
-      const art = findArticleForTweetId(tweetId);
-      if (art) {
-        payloadJson = extractTweetFromReactFiber(art, tweetId) || extractTweetSeedFromDom(art, targetUrl) || "";
-      }
-    }
-    if (!payloadJson && tweetId && typeof fetch === "function") {
-      try {
-        const synUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&token=${syndicationToken(tweetId)}`;
-        const res = await fetch(synUrl, { credentials: "omit" });
-        if (res.ok) payloadJson = await res.text();
-      } catch (_) {}
-    }
-    if (!payloadJson && /^https?:\/\//i.test(targetUrl || "") && typeof fetch === "function") {
-      try {
-        const pageRes = await fetch(targetUrl, { credentials: "include" });
-        if (pageRes.ok) payloadJson = await pageRes.text();
-      } catch (_) {}
-    }
-    if (tweetId && payloadJson) cacheTweetPayload(tweetId, payloadJson);
-    try {
-      await nativeInvoke("submit_downloader_probe", {
-        requestId,
-        payloadJson: payloadJson || ""
-      });
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  window.__xnowTools = {
-    openDownloader: openNativeDownloader,
-    probePostForDownloader,
-    pickActiveFeedMedia,
-    openImageViewer: showImageViewer,
-    closeImageViewer
-  };
+  // Shared by x-rail.js and x-settings.js.
+  window.__xnowTools = { invoke, el, icon: svgIcon, trapFocus, openDownloader, pickActiveFeedMedia };
 
   document.addEventListener("contextmenu", event => {
     const media = mediaFromTarget(event.target) || mediaAtPoint(event.clientX, event.clientY);
@@ -1911,7 +1670,7 @@
         }] : []),
         {
           label: "Open in X-Now Downloader",
-          action: () => openNativeDownloader(postUrlForMedia(media), media)
+          action: () => openDownloader(postUrlForMedia(media), media)
         },
         {
           label: kind === "video" ? "Open video post in default browser" : "Open post in default browser",
@@ -1929,26 +1688,24 @@
   // X's sidebar profile tab is an <a data-testid="AppTabBar_Profile_Link">
   // whose href is "/<handle>". The Rust side watches document.title for the
   // "XNOW:" prefix and rewrites the native title.
-  // The link is absent for a moment while X re-renders; only a longer absence
-  // is a sign-out. Rust closes the sign-in popups when a sign-in follows one.
-  const SIGNED_OUT_AFTER_MS = 5000;
+  // A missing link alone proves nothing, because X re-renders and loads slowly.
+  // Signed out means that X itself offers to sign in.
+  // Rust closes the sign-in popups when a sign-in follows a signed-out report.
+  const SIGN_IN_OFFER = 'a[href^="/login"], a[href*="mode=login"], a[href*="/flow/login"], a[href*="/flow/signup"], [data-testid="loginButton"]';
   let lastHandle = null;
-  let absentSince = 0;
   let reportedOut = false;
   function refreshHandle() {
     try {
       const link = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
       const handle = link?.getAttribute?.("href")?.replace(/^\//, "").replace(/\/$/, "") || "";
       if (handle) {
-        absentSince = 0;
         reportedOut = false;
         if (handle === lastHandle) return;
         lastHandle = handle;
         document.title = `XNOW:${handle}`;
         return;
       }
-      if (!absentSince) absentSince = Date.now();
-      if (reportedOut || Date.now() - absentSince < SIGNED_OUT_AFTER_MS) return;
+      if (reportedOut || !document.querySelector(SIGN_IN_OFFER)) return;
       reportedOut = true;
       lastHandle = null;
       document.title = "XNOWOUT:";
@@ -2049,7 +1806,6 @@
       }
       _xnowPlayingAudio = null;
       applyDefaultVideoAudio(target);
-      if (isStandaloneVideo(target)) activateVideoAudio(target);
       target.play().catch(() => {});
       return "resumed";
     } catch (error) {
@@ -2100,33 +1856,40 @@
   // computed body background once it is a concrete color, and again whenever
   // it changes. The native side re-syncs via set_background_color.
   var _xnowLastThemeKey = null;
+  function solidColour(node) {
+    // Anything see-through means "not decided yet". Reporting it would darken a light theme.
+    const m = node && getComputedStyle(node).backgroundColor.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+    return m ? m.slice(1).map(Number) : null;
+  }
   function reportThemeBackground(force) {
     try {
       if (!force && document.hidden) return;
-      var body = document.body;
-      if (!body) return;
-      var bg = getComputedStyle(body).backgroundColor;
-      if (!bg) return;
-      // A transparent body (rgba alpha < 1) means the theme is not resolved
-      // yet — reporting it would paint the native background black mid-light-
-      // theme (the exact flash class this reporter exists to prevent).
-      var alpha = bg.match(/^rgba\([^)]*,\s*([\d.]+)\)$/);
-      if (alpha && parseFloat(alpha[1]) < 1) return;
-      var m = bg.match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)/);
-      if (!m) return; // still transparent/undecided — keep the launch default
-      var key = m[1] + "," + m[2] + "," + m[3];
+      // X's signed-out pages colour the root and leave the body transparent.
+      const rgb = solidColour(document.body) || solidColour(document.documentElement);
+      if (!rgb) return;
+      const key = rgb.join(",");
       if (key === _xnowLastThemeKey) return;
       _xnowLastThemeKey = key;
-      applyPageTheme(+m[1], +m[2], +m[3]);
+      applyPageTheme(...rgb);
       document.title = "XNOWBG:" + key;
     } catch (error) {
       console.warn("X-Now theme report failed:", error);
     }
   }
-  // X applies the theme some seconds after load; sample a few times, then on
-  // every visible slow tick (skipped when hidden to save wakeups).
-  [400, 1500, 4000, 8000].forEach(delay => setTimeout(() => reportThemeBackground(false), delay));
+  // X sets its theme through attributes on the root and the body, so a change is
+  // reported in the same frame. The slow tick catches a stylesheet that arrives late.
+  function watchTheme() {
+    reportThemeBackground(false);
+    const watcher = new MutationObserver(() => reportThemeBackground(false));
+    const attributes = { attributes: true, attributeFilter: ["class", "style", "data-theme"] };
+    watcher.observe(document.documentElement, attributes);
+    watcher.observe(document.body, attributes);
+  }
+  if (document.body) watchTheme();
+  else document.addEventListener("DOMContentLoaded", watchTheme, { once: true });
+  window.addEventListener("load", () => reportThemeBackground(false), { once: true });
   setInterval(() => reportThemeBackground(false), 5000);
+
   // Manual trigger for the regression harness (same pattern as the other
   // __-prefixed page APIs the native side and tests drive directly).
   window.__xnowReportThemeBackground = () => reportThemeBackground(true);
@@ -2170,11 +1933,12 @@
   const USER_DEEP_IDLE_AFTER_MS = 60000;
   let _xnowLastActivity = Date.now();
   let _xnowPollTimer = null;
-  let _xnowPollRunning = false;
 
   function markUserActive() {
+    // Only an idle page has a slow tick to cut short.
+    const wasIdle = Date.now() - _xnowLastActivity >= USER_IDLE_AFTER_MS;
     _xnowLastActivity = Date.now();
-    syncPollTick();
+    if (wasIdle) syncPollTick();
   }
 
   function pollIntervalMs() {
@@ -2187,8 +1951,6 @@
 
   function pollTick() {
     _xnowPollTimer = null;
-    if (_xnowPollRunning) return; // a tick overran; the next arm re-checks
-    _xnowPollRunning = true;
     try {
       refreshHandle();
       const currentRoute = window.location.href;
@@ -2197,8 +1959,6 @@
       if (currentRoute !== lastRoute) scheduleScan();
     } catch (error) {
       console.warn("X-Now route poll failed:", error);
-    } finally {
-      _xnowPollRunning = false;
     }
     armPollTick();
   }
@@ -2275,10 +2035,7 @@
             mountGuardMark(node);
             videoWasAdded = true;
           } else if (node instanceof Element) {
-            if (node.tagName === "VIDEO") {
-              mountGuardMark(node);
-              videoWasAdded = true;
-            } else if (!node.classList?.contains("xnow-ui")) {
+            if (!node.classList?.contains("xnow-ui")) {
               const vids = node.querySelectorAll?.("video");
               if (vids && vids.length) {
                 vids.forEach(mountGuardMark);

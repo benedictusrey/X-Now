@@ -15,15 +15,15 @@
   if (window.__xnowRailInstalled) return;
   window.__xnowRailInstalled = true;
 
+  const { icon, openDownloader, pickActiveFeedMedia } = window.__xnowTools;
+
   // Replaced by the native side with a data URI of the 128px brand icon.
   const BRAND_ICON = "__XNOW_BRAND_ICON__";
   const LOAD_WAIT_MS = 2500;
   const POLL_MS = 200;
   const EDGE_GAP = 8;     // from X's nav to the panel's border
-  const SAFETY_MS = 4000; // if X's nav never appears, show the buttons anyway
   const SETTLE_STABLE_FRAMES = 6; // frames the nav must hold still before a settle ends
   const SETTLE_MAX_FRAMES = 90;   // about 1.5 s at 60 fps, a cap if X keeps moving
-  const SVG_NS = "http://www.w3.org/2000/svg";
   const PAIR_SIZE = 36;               // button size beside the logo
   const PAIR_GAP = 4;                 // gap between rail buttons
   const RAIL_COUNT = 3;               // Settings, Downloader, Refresh
@@ -37,7 +37,7 @@
       top: 40px;
       left: 200px;
       /* Top layer: X's opaque columns use high z-index values. The Settings
-         scrim (2147483000) still sits above the rail. */
+         scrim (2147483000) still sits above the buttons. */
       z-index: 2147482900;
       display: inline-flex;
       align-items: center;
@@ -47,6 +47,8 @@
       transition: opacity 180ms var(--xnow-ease);
     }
     .xnow-rail-tools.is-placed { opacity: 1; pointer-events: auto; }
+    /* Not over X's own pop-ups, such as the full-size photo view. */
+    body:has([role="dialog"][aria-modal="true"]:not(.xnow-ui)) .xnow-rail-tools { visibility: hidden; }
     .xnow-rail-btn {
       display: inline-flex;
       align-items: center;
@@ -89,7 +91,6 @@
 
   let toolsEl = null;
   let brandEl = null;
-  let downloadEl = null;
   let refreshEl = null;
   let busy = false;
   let logoEl = null;
@@ -100,81 +101,26 @@
     brandEl?.setAttribute("aria-expanded", event.detail?.open ? "true" : "false");
   });
 
-  function brandButton() {
+  function railButton(className, label, content, onClick) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "xnow-rail-btn xnow-rail-brand-btn xnow-ui";
-    button.setAttribute("aria-label", "X-Now settings");
-    button.setAttribute("aria-haspopup", "dialog");
-    button.setAttribute("aria-expanded", "false");
-    button.title = "X-Now settings";
+    button.className = `xnow-rail-btn ${className} xnow-ui`;
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.appendChild(content);
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
+  function brandButton() {
     const img = document.createElement("img");
     img.className = "xnow-rail-brand";
     img.src = BRAND_ICON;
     img.alt = "";
     img.draggable = false;
-    button.appendChild(img);
-    button.addEventListener("click", () => window.__xnowToggleSettings?.());
-    return button;
-  }
-
-  // Downloader icon (placed directly on the left of Refresh feed).
-  function downloadIcon() {
-    const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("aria-hidden", "true");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "2");
-    svg.setAttribute("stroke-linecap", "round");
-    svg.setAttribute("stroke-linejoin", "round");
-    for (const d of ["M12 3v12", "m7 10 5 5 5-5", "M5 20h14"]) {
-      const path = document.createElementNS(SVG_NS, "path");
-      path.setAttribute("d", d);
-      svg.appendChild(path);
-    }
-    return svg;
-  }
-
-  function downloadControl() {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "xnow-rail-btn xnow-rail-download xnow-ui";
-    button.setAttribute("aria-label", "X-Now Downloader");
-    button.title = "X-Now Downloader";
-    button.appendChild(downloadIcon());
-    button.addEventListener("click", () => {
-      window.__xnowTools?.openDownloader?.("", window.__xnowTools?.pickActiveFeedMedia?.() || null);
-    });
-    return button;
-  }
-
-  // The refresh arrows, built with DOM calls (no innerHTML).
-  function refreshIcon() {
-    const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("aria-hidden", "true");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "2");
-    svg.setAttribute("stroke-linecap", "round");
-    svg.setAttribute("stroke-linejoin", "round");
-    for (const d of ["M21 12a9 9 0 1 1-2.64-6.36", "M21 4v5h-5"]) {
-      const path = document.createElementNS(SVG_NS, "path");
-      path.setAttribute("d", d);
-      svg.appendChild(path);
-    }
-    return svg;
-  }
-
-  function refreshControl() {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "xnow-rail-btn xnow-refresh xnow-ui";
-    button.setAttribute("aria-label", "Refresh feed");
-    button.title = "Refresh feed";
-    button.appendChild(refreshIcon());
-    button.addEventListener("click", () => refreshFeed());
+    const button = railButton("xnow-rail-brand-btn", "X-Now settings", img, () => window.__xnowToggleSettings?.());
+    button.setAttribute("aria-haspopup", "dialog");
+    button.setAttribute("aria-expanded", "false");
     return button;
   }
 
@@ -191,8 +137,7 @@
   // Home link is missing.
 
   function homeLink() {
-    return document.querySelector('nav[aria-label="Primary"] a[href="/home"]') ||
-      document.querySelector('a[data-testid="AppTabBar_Home_Link"]');
+    return document.querySelector('a[data-testid="AppTabBar_Home_Link"]') || primaryNav()?.querySelector('a[href="/home"]');
   }
 
   function newPostsPill() {
@@ -259,17 +204,12 @@
   window.__xnowRefreshFeed = refreshFeed;
 
   // ── Placement ────────────────────────────────────────────────────────────
-  // X's primary nav is the left panel's content. Its right edge, plus a gap, is
-  // the panel's edge. The Settings sheet opens from the same edge.
+  // X's primary nav is the left panel's content, and its right edge plus a gap is
+  // the panel's edge. X translates the nav's label, so its Home tab identifies it.
   function primaryNav() {
-    return document.querySelector('nav[aria-label="Primary"]');
+    return document.querySelector('[data-testid="AppTabBar_Home_Link"]')?.closest("nav")
+      || document.querySelector('nav[aria-label="Primary"]');
   }
-
-  function panelEdge() {
-    const nav = primaryNav();
-    return nav ? nav.getBoundingClientRect().right + EDGE_GAP : null;
-  }
-  window.__xnowRailEdge = () => panelEdge() ?? 288;
 
   // The logo: a link holding only an SVG, sitting above the nav and inside its
   // horizontal span. Scoped to nav's container first to avoid full-document reflows.
@@ -287,9 +227,6 @@
     return Array.from(document.querySelectorAll('a, [role="link"]')).find(match) || null;
   }
 
-  // Pins the buttons to the panel's right end, centred on the logo (or just above
-  // the nav when no logo is found). Does nothing while X's nav is absent, so the
-  // safety-net position stays in place until the nav shows.
   // Places the pair at a button size, then shows it.
   function show(size, left, top, gap = PAIR_GAP) {
     toolsEl.style.setProperty("--rail-size", `${Math.round(size)}px`);
@@ -299,25 +236,31 @@
     toolsEl.classList.add("is-placed");
   }
 
+  function hide() {
+    toolsEl.classList.remove("is-placed");
+  }
+
+  // Pins the buttons to the panel's right end, centred on the logo, or just above
+  // the nav when there is no logo. Without room they hide, and never cover X.
+  // X's sign-in pages have no nav, so they show no buttons.
   function place() {
     if (!toolsEl?.isConnected) return;
     const nav = primaryNav();
-    if (!nav) return;
-    const edge = panelEdge();
-    // The Settings sheet opens from this edge through the same variable, so it follows X's panel.
-    document.documentElement.style.setProperty("--xnow-sheet-left", `${Math.round(edge)}px`);
+    if (!nav) return hide();
     if (!logoEl?.isConnected) logoEl = findLogo(nav);
     const logo = logoEl?.getBoundingClientRect();
     const navRect = nav.getBoundingClientRect();
-    const beside = edge - 16 - PAIR_WIDTH;
+    // X's phone layout: a tab bar along the bottom, with no left panel.
+    if (navRect.width > navRect.height) return hide();
+    const beside = navRect.right + EDGE_GAP - 16 - PAIR_WIDTH;
     // Beside the logo: the pair starts right of the logo and stays inside the nav's span.
     const clear = Math.max(navRect.left, logo && logo.height > 0 ? logo.right + 8 : navRect.left);
     if (beside >= Math.max(8, clear)) {
       const top = logo && logo.height > 0
         ? logo.top + (logo.height - PAIR_SIZE) / 2
         : navRect.top - 46;
-      show(PAIR_SIZE, beside, top);
-      return;
+      // On a short window X scrolls its left panel, and the logo leaves the view.
+      return top < 0 ? hide() : show(PAIR_SIZE, beside, top);
     }
     // Icon-only sidebar: X centres the logo above the icons, so there is no room beside
     // it. The pair goes in the gap between the logo and the first icon, at the largest
@@ -331,10 +274,7 @@
     const maxWidthPerBtn = Math.floor((navRect.width - iconGap * (RAIL_COUNT - 1)) / RAIL_COUNT);
     const size = Math.min(PAIR_SIZE, Math.floor(gap) - 4, maxWidthPerBtn);
     const width = size * RAIL_COUNT + iconGap * (RAIL_COUNT - 1);
-    if (size < MIN_SIZE) {
-      toolsEl.classList.remove("is-placed");
-      return;
-    }
+    if (size < MIN_SIZE || logoGlyph.top < 0) return hide();
     const centred = (navRect.left + navRect.right) / 2 - width / 2;
     const pairLeft = Math.max(navRect.left, Math.min(centred, navRect.right - width));
     show(size, pairLeft, logoGlyph.bottom + (gap - size) / 2, iconGap);
@@ -345,32 +285,19 @@
     toolsEl = document.createElement("div");
     toolsEl.className = "xnow-rail-tools xnow-ui";
     brandEl = brandButton();
-    downloadEl = downloadControl();
-    refreshEl = refreshControl();
-    toolsEl.append(brandEl, downloadEl, refreshEl);
+    refreshEl = railButton("xnow-refresh", "Refresh feed", icon("refresh"), refreshFeed);
+    toolsEl.append(
+      brandEl,
+      railButton("xnow-rail-download", "X-Now Downloader", icon("download"), () => openDownloader("", pickActiveFeedMedia())),
+      refreshEl
+    );
     document.body.appendChild(toolsEl);
-  }
-
-  function reveal() {
-    toolsEl?.classList.add("is-placed");
   }
 
   // Shows the buttons as soon as X's nav exists. Safe to call often.
   function sync() {
-    if (!primaryNav()) return false;
-    if (!toolsEl?.isConnected) build();
+    if (!toolsEl?.isConnected && primaryNav()) build();
     place();
-    return true;
-  }
-
-  // Safety net: X changed its markup and no nav ever appeared. Show the buttons
-  // at the spot X's logo usually occupies, so they stay usable.
-  function safetyNet() {
-    if (sync()) return;
-    if (!toolsEl?.isConnected) build();
-    toolsEl.style.top = "14px";
-    toolsEl.style.left = "72px";
-    reveal();
   }
 
   // X re-lays out its columns after a resize, such as a zoom change. The move does
@@ -430,7 +357,10 @@
     }).observe(document.body, { childList: true, subtree: true });
     viewportSize.observe(document.documentElement);
     window.addEventListener("resize", settle, { passive: true });
-    setTimeout(safetyNet, SAFETY_MS);
+    // The panel scrolls on its own when the window is too short for it.
+    window.addEventListener("scroll", event => {
+      if (event.target !== document && lastNav && event.target.contains?.(lastNav)) place();
+    }, { capture: true, passive: true });
   }
 
   // The page's <head> does not exist while this script runs from the init

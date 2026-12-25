@@ -170,7 +170,9 @@ const doc2 = win2.document;
 
 // Feed videos start muted (X autoplay rule) once the scan tick applies defaults.
 const feedVideo = makeVideo(dom2, { playing: true });
-win2.setTimeout(() => {
+win2.setTimeout(async () => {
+  // Without the native bridge the page opens the link itself, a moment later.
+  const settled = () => new Promise(resolve => setTimeout(resolve, 0));
   assert(feedVideo.muted === true, 'feed video starts muted (X autoplay rule)');
 
   // Lightbox video: user gesture -> unmuted at 50%.
@@ -217,6 +219,7 @@ win2.setTimeout(() => {
   doc2.body.appendChild(externalLink);
   const externalClick = new win2.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
   const externalPrevented = !externalLink.dispatchEvent(externalClick);
+  await settled();
   assert(externalPrevented, 'external link click is intercepted');
   assert(opened.includes('https://example.com/article'), 'external link handed to the default browser');
 
@@ -225,6 +228,7 @@ win2.setTimeout(() => {
   tcoLink.textContent = 'tco';
   doc2.body.appendChild(tcoLink);
   const tcoPrevented = !tcoLink.dispatchEvent(new win2.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+  await settled();
   assert(tcoPrevented && opened.includes('https://t.co/abc123'), 't.co redirect link handed to the browser');
 
   const internalLink = doc2.createElement('a');
@@ -237,6 +241,7 @@ win2.setTimeout(() => {
 
   const ctrlClick = new win2.MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ctrlKey: true });
   const ctrlPrevented = !externalLink.dispatchEvent(ctrlClick);
+  await settled();
   assert(ctrlPrevented === false, 'modifier-click on external link not intercepted (Rust router handles it)');
   assert(opened.filter(u => u === 'https://example.com/article').length === 1, 'modifier-click did not double-open');
 
@@ -250,6 +255,7 @@ win2.setTimeout(() => {
     const invoked = [];
     const fetchCalls = [];
     let failAllDownloads = false;
+    let failPostMedia = false;
     win2.__TAURI__ = { core: { invoke: async (cmd, args) => {
       invoked.push({ cmd, ...args });
       if (cmd === 'download_media') {
@@ -259,6 +265,10 @@ win2.setTimeout(() => {
       if (cmd === 'save_media_bytes') return 'C:\\Users\\x\\Downloads\\X-Now\\fetched.jpg';
       if (cmd === 'prepare_download_folder') return 'C:\\Users\\x\\Downloads\\X-Now';
       if (cmd === 'open_downloader_window') return undefined;
+      if (cmd === 'save_post_media') {
+        if (failPostMedia) throw new Error('X does not show this post.');
+        return 'C:\\Users\\x\\Downloads\\X-Now\\v.mp4';
+      }
       throw new Error('unexpected ' + cmd);
     } } };
     win2.fetch = async (url, opts) => {
@@ -298,12 +308,11 @@ win2.setTimeout(() => {
     const toastA = win2.document.querySelector('.xnow-toast');
     assert(toastA && toastA.textContent.includes('Saved image'), 'image saved at full resolution (toast)');
 
-    // B: extensionless twimg resource URL used when the element has no src
+    // B: a picture without an address never takes another picture's address
     win2.performance.getEntriesByType = () => [{ name: 'https://pbs.twimg.com/media/BBB?format=jpg&name=240x240', initiatorType: 'img' }];
     const imgB = postWithImg(win2, null);
     await saveImageViaMenu(win2, imgB);
-    const dlB = invoked.filter(c => c.cmd === 'download_media').pop();
-    assert(dlB && dlB.url === 'https://pbs.twimg.com/media/BBB?format=jpg&name=240x240', 'extensionless twimg URL resolved from resources');
+    assert(!invoked.some(c => c.cmd === 'download_media' && c.url.includes('BBB')), 'an image without an address never saves another image from the page');
 
     // C: all native downloads fail -> fetch fallback with credentials OMIT
     failAllDownloads = true;
@@ -313,118 +322,50 @@ win2.setTimeout(() => {
     assert(mediaFetch && mediaFetch.creds === 'omit', 'cross-origin media fetch uses credentials omit (CORS-safe)');
     assert(invoked.some(c => c.cmd === 'save_media_bytes'), 'fallback saved bytes via save_media_bytes');
 
-    // D: blob-only VIDEO must download the CLICKED post's video (og:video from
-    // its post page), NEVER the first post's mp4 from page-wide resources —
-    // the 'always downloaded the first post' regression.
-    win2.fetch = async (url, opts) => {
-      fetchCalls.push({ url, creds: opts && opts.credentials });
-      if (/\/status\//.test(url)) {
-        return {
-          ok: true,
-          headers: { get: () => 'text/html' },
-          text: async () => '<html><head><meta property="og:video" content="https://video.twimg.com/ext_tw_video/987654/pu/vid/avc1/720x720/SECOND.mp4?format=mp4"/><meta property="og:image" content="https://pbs.twimg.com/static/money/x-card-animation-v4.mp4"/></head></html>'
-        };
-      }
-      return { ok: true, headers: { get: () => 'image/jpeg' }, arrayBuffer: async () => new ArrayBuffer(16) };
-    };
+    // D: a streaming video is saved through its own post, never from addresses the
+    // page happened to load (the 'always downloaded the first post' regression).
     win2.performance.getEntriesByType = () => [
-      { name: 'https://video.twimg.com/ext_tw_video/111111/pu/vid/avc1/720x720/FIRST.mp4', initiatorType: 'video' },
-      { name: 'https://video.twimg.com/ext_tw_video/222222/pu/vid/avc1/720x720/OTHER.mp4', initiatorType: 'video' },
-      { name: 'https://video.twimg.com/ext_tw_video/987654/pl/PLAYLIST.m3u8?tag=14', initiatorType: 'video' }
-    ];
-    const articleD = win2.document.createElement('article');
-    articleD.setAttribute('data-testid', 'tweet');
-    const linkD = win2.document.createElement('a');
-    linkD.href = 'https://x.com/someone/status/1234567890123';
-    const videoD = win2.document.createElement('video');
-    videoD.dataset.testRect = '300,300,0,0';
-    videoD.src = 'blob:https://x.com/vid-clicked';
-    articleD.appendChild(linkD);
-    articleD.appendChild(videoD);
-    win2.document.body.appendChild(articleD);
-    videoD.dispatchEvent(new win2.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
-    const menuD = win2.document.querySelector('.xnow-media-menu');
-    const btnD = Array.from(menuD.querySelectorAll('button')).find(b => b.textContent.includes('Save video'));
-    btnD.click();
-    await new Promise(r => setTimeout(r, 200));
-    const dlD = invoked.filter(c => c.cmd === 'download_media' && /SECOND|FIRST|OTHER/.test(c.url));
-    assert(dlD.length >= 1 && dlD[0].url.includes('SECOND.mp4'),
-      'blob video resolves to the CLICKED post og:video (post page wins over page-wide resources)');
-    assert(!invoked.some(c => c.cmd === 'download_media' && c.url.includes('FIRST.mp4')),
-      'first post mp4 from resources never tried for the clicked video');
-    assert(!invoked.some(c => c.cmd === 'download_media' && /\.m3u8/.test(c.url)),
-      'HLS playlist URLs are excluded from candidates');
-    const toastD = win2.document.querySelector('.xnow-toast');
-    assert(toastD && toastD.textContent.includes('Saved video'), 'video success toast shown');
-
-    // E: poster-ID scoping + UI-asset exclusion + post-URL suffix stripping —
-    // even when the post page fetch FAILS, resources are pinned to the clicked
-    // video via its poster's media ID, and X's own UI animation is never saved.
-    failAllDownloads = false;
-    win2.fetch = async (url, opts) => {
-      fetchCalls.push({ url, creds: opts && opts.credentials });
-      if (/\/status\//.test(url)) return { ok: false, status: 500 };
-      return { ok: true, headers: { get: () => 'image/jpeg' }, arrayBuffer: async () => new ArrayBuffer(16) };
-    };
-    win2.performance.getEntriesByType = () => [
-      { name: 'https://pbs.twimg.com/static/money/x-card-animation-v4.mp4', initiatorType: 'video' },
-      { name: 'https://video.twimg.com/ext_tw_video/111111/pu/vid/avc1/720x720/FIRST.mp4', initiatorType: 'video' },
-      { name: 'https://video.twimg.com/ext_tw_video/777888/pu/vid/avc1/720x720/TARGET.mp4?tag=14', initiatorType: 'video' }
-    ];
-    const articleE = win2.document.createElement('article');
-    articleE.setAttribute('data-testid', 'tweet');
-    const linkE = win2.document.createElement('a');
-    linkE.href = 'https://x.com/someone/status/9999999999/photo/1';
-    const videoE = win2.document.createElement('video');
-    videoE.dataset.testRect = '300,300,0,0';
-    videoE.src = 'blob:https://x.com/vid-e';
-    videoE.poster = 'https://pbs.twimg.com/ext_tw_video_thumb/777888/pu/img/thumb.jpg';
-    articleE.appendChild(linkE);
-    articleE.appendChild(videoE);
-    win2.document.body.appendChild(articleE);
-    videoE.dispatchEvent(new win2.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 80 }));
-    const menuE = win2.document.querySelector('.xnow-media-menu');
-    const btnE = Array.from(menuE.querySelectorAll('button')).find(b => b.textContent.includes('Save video'));
-    btnE.click();
-    await new Promise(r => setTimeout(r, 200));
-    const dlE = invoked.filter(c => c.cmd === 'download_media' && /FIRST|TARGET/.test(c.url));
-    assert(dlE.length >= 1 && dlE[0].url.includes('777888'),
-      'poster-ID scoping: clicked video resource (777888) wins over first page video (111111) even when the post fetch fails');
-    assert(!invoked.some(c => c.cmd === 'download_media' && c.url.includes('x-card-animation')),
-      'X UI animation asset is never downloaded');
-    assert(fetchCalls.some(f => f.url === 'https://x.com/someone/status/9999999999'),
-      'post link /photo/1 suffix stripped before fetching the post page');
-
-    // E2: blob video with no poster and a failing post fetch -> NO page-wide
-    // fallback: the video is never mis-attributed; it goes to the Cobalt
-    // hand-off with the correct post link instead.
-    invoked.length = 0;
-    const openedE2 = [];
-    const realOpenE2 = win2.open;
-    win2.open = (url) => { openedE2.push(url); return null; };
-    win2.performance.getEntriesByType = () => [
-      { name: 'https://pbs.twimg.com/static/money/x-card-animation-v4.mp4', initiatorType: 'video' },
       { name: 'https://video.twimg.com/ext_tw_video/111111/pu/vid/avc1/720x720/FIRST.mp4', initiatorType: 'video' }
     ];
-    const videoE2 = win2.document.createElement('video');
-    videoE2.dataset.testRect = '300,300,0,0';
-    videoE2.src = 'blob:https://x.com/vid-e2';
-    const articleE2 = win2.document.createElement('article');
-    articleE2.setAttribute('data-testid', 'tweet');
-    const linkE2 = win2.document.createElement('a');
-    linkE2.href = 'https://x.com/someone/status/8888888888';
-    articleE2.append(linkE2, videoE2);
-    win2.document.body.appendChild(articleE2);
-    videoE2.dispatchEvent(new win2.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 90, clientY: 90 }));
-    const menuE2 = win2.document.querySelector('.xnow-media-menu');
-    const btnE2 = Array.from(menuE2.querySelectorAll('button')).find(b => b.textContent.includes('Save video'));
-    btnE2.click();
-    await new Promise(r => setTimeout(r, 200));
-    const dlE2 = invoked.filter(c => c.cmd === 'download_media');
-    assert(dlE2.length === 0, 'no page-wide video is ever downloaded for an unresolvable blob video');
-    assert(openedE2.some(u => u.includes('cobalt.tools/?u=https%3A%2F%2Fx.com%2Fsomeone%2Fstatus%2F8888888888')),
-      'unresolvable video hands off to Cobalt with the CLICKED post link');
-    win2.open = realOpenE2;
+    async function saveVideoOf(postHref, poster) {
+      const article = win2.document.createElement('article');
+      article.setAttribute('data-testid', 'tweet');
+      const link = win2.document.createElement('a');
+      link.href = postHref;
+      const video = win2.document.createElement('video');
+      video.dataset.testRect = '300,300,0,0';
+      video.src = 'blob:https://x.com/vid-clicked';
+      video.poster = poster;
+      article.append(link, video);
+      win2.document.body.appendChild(article);
+      video.dispatchEvent(new win2.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+      Array.from(win2.document.querySelectorAll('.xnow-media-menu button')).find(b => b.textContent.includes('Save video')).click();
+      await new Promise(r => setTimeout(r, 100));
+    }
+    failAllDownloads = false;
+    const poster = 'https://pbs.twimg.com/ext_tw_video_thumb/777888/pu/img/thumb.jpg';
+    await saveVideoOf('https://x.com/someone/status/9999999999/video/1', poster);
+    const post = invoked.find(c => c.cmd === 'save_post_media');
+    assert(post?.url === 'https://x.com/someone/status/9999999999', 'a streaming video is saved through its own post link');
+    assert(post?.itemHint === poster, 'the poster tells which video of the post is meant');
+    assert(!invoked.some(c => c.cmd === 'download_media' && c.url.includes('FIRST')), 'another post\'s video is never saved');
+    assert(Array.from(doc2.querySelectorAll('.xnow-toast')).some(t => t.textContent.includes('Saved video')), 'video success toast shown');
+
+    // E: when X does not give the video, Cobalt gets the clicked post's link
+    failPostMedia = true;
+    const openedE = [];
+    const realOpenE = win2.open;
+    win2.open = url => { openedE.push(url); return null; };
+    await saveVideoOf('https://x.com/someone/status/8888888888', '');
+    assert(openedE.some(u => u.includes('cobalt.tools/?u=https%3A%2F%2Fx.com%2Fsomeone%2Fstatus%2F8888888888')),
+      'an unavailable video hands off to Cobalt with the clicked post link');
+    win2.open = realOpenE;
+
+    // F: a new volume in Settings reaches videos already on the page
+    const loud = makeVideo(dom2, { volume: 0.2 });
+    win2.__xnowSettings = { feedVolume: 65, standaloneVolume: 50 };
+    win2.dispatchEvent(new win2.Event('xnow:settings-applied'));
+    assert(Math.abs(loud.volume - 0.65) < 0.01, 'a changed volume reaches videos already on the page');
 
     // G: clicks on media elements are never handed off (ad click-through guard)
     const opened = [];
@@ -454,6 +395,10 @@ win2.setTimeout(() => {
 // The native side parses exactly "XNOWBG:r,g,b" from document.title; the page
 // must never emit it for a transparent/undecided body color (would darken a
 // light theme), must deduplicate unchanged colors, and must re-report on change.
+const rootOnly = makeDom();
+rootOnly.window.document.documentElement.style.backgroundColor = 'rgb(255, 255, 255)';
+rootOnly.window.__xnowReportThemeBackground();
+assert(rootOnly.window.document.title === 'XNOWBG:255,255,255', 'signed-out pages colour the root; that colour is reported');
 const reportTheme = window.__xnowReportThemeBackground;
 assert(typeof reportTheme === 'function', '__xnowReportThemeBackground exposed');
 assert(doc.title.indexOf('XNOWBG:') === -1,

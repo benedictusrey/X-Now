@@ -1,0 +1,111 @@
+{
+ "data": {
+  "tweet_result_by_rest_id": {
+   "id": "VHdlZXRSZXN1bHRzOjE3MzI4MjQ2ODQ2ODM3ODQ1MTY=",
+   "rest_id": "1732824684683784516",
+   "result": {
+    "__isTweetResult": "Tweet",
+    "__typename": "Tweet",
+    "cashtag_attachments": [],
+    "core": {
+     "user_results": {
+      "id": "VXNlclJlc3VsdHM6MzQ3NDMyNTE=",
+      "rest_id": "34743251",
+      "result": {
+       "__typename": "User",
+       "core": {
+        "name": "SpaceX",
+        "screen_name": "SpaceX"
+       },
+       "id": "VXNlcjozNDc0MzI1MQ==",
+       "parody_commentary_fan_label": "None",
+       "profile_image_shape": "Square",
+       "rest_id": "34743251",
+       "super_follow_eligible": false
+      }
+     }
+    },
+    "details": {
+     "cashtag_entities": [],
+     "created_at_ms": 1701972573000,
+     "display_text_range": [
+      0,
+      77
+     ],
+     "full_text": "At dawn from the gateway to Mars, the launch of Starship’s second flight test https://t.co/ffKnsVKwG4",
+     "hashtag_entities": [],
+     "smarttags": []
+    },
+    "id": "VHdlZXQ6MTczMjgyNDY4NDY4Mzc4NDUxNg==",
+    "is_translatable": false,
+    "legacy": {
+     "entities": {
+      "media": [
+       {
+        "expanded_url": "https://x.com/SpaceX/status/1732824684683784516/video/1"
+       }
+      ]
+     },
+     "lang": "en",
+     "possibly_sensitive": false
+    },
+    "media_entities2": [
+     {
+      "__typename": "ApiMediaEntity",
+      "additional_media_info": {
+       "monetizable": false
+      },
+      "expanded_url": "https://x.com/SpaceX/status/1732824684683784516/video/1",
+      "ext_media_availability": {
+       "status": "Available"
+      },
+      "ext_playlists": [],
+      "id_str": "1732820284301058052",
+      "indices": [
+       78,
+       101
+      ],
+      "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/1732820284301058052/pu/img/A-6jgWgxmMJ43_YO.jpg",
+      "original_info": {
+       "height": 1080,
+       "width": 1920
+      },
+      "type": "video",
+      "video_info": {
+       "duration_millis": 114322,
+       "variants": [
+        {
+         "content_type": "application/x-mpegURL",
+         "url": "https://video.twimg.com/ext_tw_video/1732820284301058052/pu/pl/Q2QhucaxDCnxy4JK.m3u8?tag=14&v=4ae"
+        },
+        {
+         "bitrate": 256000,
+         "content_type": "video/mp4",
+         "url": "https://video.twimg.com/ext_tw_video/1732820284301058052/pu/vid/avc1/480x270/NPmfRtCo-gb9gNp_.mp4?tag=14"
+        },
+        {
+         "bitrate": 832000,
+         "content_type": "video/mp4",
+         "url": "https://video.twimg.com/ext_tw_video/1732820284301058052/pu/vid/avc1/640x360/GXpyVGw3ld262LpH.mp4?tag=14"
+        },
+        {
+         "bitrate": 2176000,
+         "content_type": "video/mp4",
+         "url": "https://video.twimg.com/ext_tw_video/1732820284301058052/pu/vid/avc1/1280x720/DRaVscvwRecHosmD.mp4?tag=14"
+        },
+        {
+         "bitrate": 10368000,
+         "content_type": "video/mp4",
+         "url": "https://video.twimg.com/ext_tw_video/1732820284301058052/pu/vid/avc1/1920x1080/K2NITCly19drRgED.mp4?tag=14"
+        }
+       ]
+      }
+     }
+    ],
+    "mention_entities": [],
+    "rest_id": "1732824684683784516",
+    "url_entities": []
+   }
+  }
+ }
+}

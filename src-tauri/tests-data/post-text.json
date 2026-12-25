@@ -1,0 +1,52 @@
+{
+ "data": {
+  "tweet_result_by_rest_id": {
+   "id": "VHdlZXRSZXN1bHRzOjIw",
+   "rest_id": "20",
+   "result": {
+    "__isTweetResult": "Tweet",
+    "__typename": "Tweet",
+    "cashtag_attachments": [],
+    "core": {
+     "user_results": {
+      "id": "VXNlclJlc3VsdHM6MTI=",
+      "rest_id": "12",
+      "result": {
+       "__typename": "User",
+       "core": {
+        "name": "jack",
+        "screen_name": "jack"
+       },
+       "id": "VXNlcjoxMg==",
+       "parody_commentary_fan_label": "None",
+       "profile_image_shape": "Circle",
+       "rest_id": "12",
+       "super_follow_eligible": false
+      }
+     }
+    },
+    "details": {
+     "cashtag_entities": [],
+     "created_at_ms": 1142974214000,
+     "display_text_range": [
+      0,
+      24
+     ],
+     "full_text": "just setting up my twttr",
+     "hashtag_entities": [],
+     "smarttags": []
+    },
+    "id": "VHdlZXQ6MjA=",
+    "is_translatable": false,
+    "legacy": {
+     "entities": {},
+     "lang": "en"
+    },
+    "media_entities2": [],
+    "mention_entities": [],
+    "rest_id": "20",
+    "url_entities": []
+   }
+  }
+ }
+}

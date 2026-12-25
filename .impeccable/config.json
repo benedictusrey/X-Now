@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "marquee",
+        "value": "*",
+        "files": [
+          "frontend/downloader.html"
+        ],
+        "createdAt": "2026-12-25T08:15:16.883Z",
+        "reason": "Claude decided: 'sweep' is the indeterminate loading bar, shown only while a post is read or a file size is unknown; no content scrolls"
+      },
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "frontend/downloader.html"
+        ],
+        "createdAt": "2026-12-25T08:15:16.988Z",
+        "reason": "Claude decided: flagged element is the segmented theme switch, whose buttons carry their own padding"
+      }
+    ]
+  }
+}
